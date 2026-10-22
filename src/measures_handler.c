@@ -32,6 +32,7 @@
 #include "common.h"
 #include "constants.h"
 #include "oml_measures.h"
+#include "json_measures.h"
 #include "measures_handler.h"
 #include "sniffer_server.h"
 
@@ -43,6 +44,11 @@ struct consumption_measure {
 struct radio_measure {
     uint8_t channel;
     int8_t rssi;
+};
+
+struct event_measure {
+    uint32_t value;
+    uint32_t source;
 };
 
 static struct _measure_handler_state {
@@ -69,14 +75,18 @@ static void calculate_time_extended(struct timeval *total_time,
 
 static void extract_data(uint8_t *dst, uint8_t **src, size_t len);
 
-void measures_handler_start(int print_measures, char *oml_config_file_path)
+int measures_handler_start(int print_measures, char *oml_config_file_path,
+        const char *json_paths[JSON_STREAMS_NUM], const char *socket_addr,
+        uint32_t stream_period_ms)
 {
     oml_measures_start(oml_config_file_path, print_measures);
+    return json_measures_start(json_paths, socket_addr, stream_period_ms);
 }
 
 void measures_handler_stop()
 {
     oml_measures_stop();
+    json_measures_stop();
 }
 
 
@@ -126,6 +136,24 @@ static void radio_handler(uint8_t *buf, struct timeval *time)
     memcpy(&radio, buf, sizeof(radio));
     oml_measures_radio(time->tv_sec, time->tv_usec,
             radio.channel, radio.rssi);
+    json_measures_radio(time->tv_sec, time->tv_usec,
+            radio.channel, radio.rssi);
+}
+
+static void event_handler(uint8_t *buf, struct timeval *time)
+{
+    struct event_measure event;
+    char name[16];
+    memcpy(&event, buf, sizeof(event));
+
+    // source 0 is the PPS, source n the GPIO n
+    if (event.source == GPIO_SOURCE_PPS)
+        snprintf(name, sizeof(name), "pps");
+    else
+        snprintf(name, sizeof(name), "gpio%u", event.source);
+
+    oml_measures_event(time->tv_sec, time->tv_usec, event.value, name);
+    json_measures_event(time->tv_sec, time->tv_usec, event.value, name);
 }
 
 
@@ -199,6 +227,8 @@ static void handle_radio_sniffer(uint8_t *data, size_t len)
     oml_measures_sniffer(timestamp.tv_sec, timestamp.tv_usec,
             channel, rssi, lqi, 1,  // crc_ok
             pkt_len - 2);  // Added two bytes for ZEP maybe remove later
+    json_measures_sniffer(timestamp.tv_sec, timestamp.tv_usec,
+            channel, rssi, lqi, 1, pkt_len - 2);
 }
 
 static void consumption_handler(uint8_t *buf, struct timeval *time)
@@ -214,6 +244,7 @@ static void consumption_handler(uint8_t *buf, struct timeval *time)
     float c = (mh_state.consumption.c ? cons.val[i++] : NAN);
 
     oml_measures_consumption(time->tv_sec, time->tv_usec, p, v, c);
+    json_measures_consumption(time->tv_sec, time->tv_usec, p, v, c);
 }
 
 static void config_consumption(int power_source, int p, int v, int c)
@@ -285,6 +316,7 @@ int handle_measure_pkt(uint8_t *data, size_t len)
     union {
         struct radio_measure radio;
         struct consumption_measure consumption;
+        struct event_measure event;
         uint8_t data;
     } buf;
 
@@ -307,6 +339,11 @@ int handle_measure_pkt(uint8_t *data, size_t len)
             handler   = radio_handler;
             meas_str  = "radio";
             meas_size = sizeof(struct radio_measure);
+            break;
+        case EVENT_FRAME:
+            handler   = event_handler;
+            meas_str  = "event";
+            meas_size = sizeof(struct event_measure);
             break;
 
         default:

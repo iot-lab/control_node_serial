@@ -24,7 +24,21 @@
 
 #include <stddef.h>
 
-void measures_handler_start(int print_measures, char *oml_config_file_path);
+#include "json_measures.h"
+
+/*
+ * Start the measures outputs
+ *
+ * oml_config_file_path: OML configuration, NULL for no OML output
+ * json_paths: JSON lines file of each stream, NULL for no file
+ * socket_addr: "host:port" streaming socket, NULL for no streaming
+ * stream_period_ms: streamed consumption downsampling period, 0 for none
+ *
+ * Return 0 on success, -1 if a JSON output can't be started
+ */
+int measures_handler_start(int print_measures, char *oml_config_file_path,
+        const char *json_paths[JSON_STREAMS_NUM], const char *socket_addr,
+        uint32_t stream_period_ms);
 int handle_measure_pkt(unsigned char *data, size_t len);
 void measures_handler_stop(void);
 

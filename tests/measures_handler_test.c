@@ -89,6 +89,73 @@ void oml_measures_sniffer(uint32_t timestamp_s, uint32_t timestamp_us,
 }
 
 
+void oml_measures_event(uint32_t timestamp_s, uint32_t timestamp_us,
+                uint32_t value, const char* name)
+{
+        count_call();
+        check_expected(timestamp_s);
+        check_expected(timestamp_us);
+        check_expected(value);
+        check_expected(name);
+}
+
+/* JSON outputs: record the calls, the values are checked with the OML ones */
+static struct {
+        int start;
+        int stop;
+        int consumption;
+        int radio;
+        int sniffer;
+        int event;
+        uint32_t event_value;
+        char event_name[16];
+} json_calls;
+
+int json_measures_start(const char *paths[JSON_STREAMS_NUM],
+                const char *socket_addr, uint32_t stream_period_ms)
+{
+        (void)paths;
+        (void)socket_addr;
+        (void)stream_period_ms;
+        json_calls.start++;
+        return 0;
+}
+int json_measures_stop(void)
+{
+        json_calls.stop++;
+        return 0;
+}
+void json_measures_consumption(uint32_t timestamp_s, uint32_t timestamp_us,
+                double power, double voltage, double current)
+{
+        (void)timestamp_s; (void)timestamp_us;
+        (void)power; (void)voltage; (void)current;
+        json_calls.consumption++;
+}
+void json_measures_radio(uint32_t timestamp_s, uint32_t timestamp_us,
+                uint32_t channel, int32_t rssi)
+{
+        (void)timestamp_s; (void)timestamp_us; (void)channel; (void)rssi;
+        json_calls.radio++;
+}
+void json_measures_sniffer(uint32_t timestamp_s, uint32_t timestamp_us,
+                uint32_t channel, int32_t rssi, uint32_t lqi,
+                uint8_t crc_ok, uint32_t length)
+{
+        (void)timestamp_s; (void)timestamp_us; (void)channel; (void)rssi;
+        (void)lqi; (void)crc_ok; (void)length;
+        json_calls.sniffer++;
+}
+void json_measures_event(uint32_t timestamp_s, uint32_t timestamp_us,
+                uint32_t value, const char *name)
+{
+        (void)timestamp_s; (void)timestamp_us;
+        json_calls.event++;
+        json_calls.event_value = value;
+        snprintf(json_calls.event_name, sizeof(json_calls.event_name),
+                        "%s", name);
+}
+
 size_t sniffer_server_send_packet(const uint8_t *data, size_t len)
 {
         int cmp = memcmp(data, "EX\02", 3);
@@ -113,6 +180,10 @@ TEST(handle_measure_pkt, test_different_packets)
         ASSERT_EQ(ret, 0);
 
         data[0] = RADIO_SNIFFER_FRAME;
+        ret = handle_measure_pkt(data, 0);
+        ASSERT_EQ(ret, 0);
+
+        data[0] = EVENT_FRAME;
         ret = handle_measure_pkt(data, 0);
         ASSERT_EQ(ret, 0);
 
@@ -146,7 +217,7 @@ TEST_F(test_handle_oml_measure, handle_multiple_values)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
 
         index = 0;
         data[index++] = 42; // measure type
@@ -225,7 +296,7 @@ TEST_F(test_handle_oml_measure, handle_consumption_packet)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
         config_consumption(PW_SRC_3_3V, 1, 1, 1);
         meas_size = mh_state.consumption.meas_len;
 
@@ -281,7 +352,7 @@ TEST_F(test_handle_oml_measure, handle_invalid_consumption_packet)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
         config_consumption(PW_SRC_3_3V, 1, 1, 1);
 
         data[0] = ((char)CONSUMPTION_FRAME);
@@ -330,7 +401,7 @@ TEST_F(test_handle_oml_measure, handle_radio_packet)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
 
         expect_value(oml_measures_radio, timestamp_s, 15);
         expect_value(oml_measures_radio, timestamp_us, 42);
@@ -339,7 +410,72 @@ TEST_F(test_handle_oml_measure, handle_radio_packet)
 
         expect_calls(oml_measures_radio, 1);
 
+        int json_radio = json_calls.radio;
         handle_measure_pkt(data, index);
+        ASSERT_EQ(json_radio + 1, json_calls.radio);
+        expect_calls(oml_measures_stop, 1);
+        measures_handler_stop();
+}
+
+// handle_event_pkt
+TEST_F(test_handle_oml_measure, handle_event_packet)
+{
+        uint8_t data[256];
+        int index = 0;
+        struct event_measure event;
+
+        uint32_t time_s;
+        uint32_t time_us;
+
+        /* header and time reference (s) */
+        data[index++] = ((char)EVENT_FRAME);
+        data[index++] = 0;
+        time_s = 15;
+        APPEND_TO_ARRAY(data, index, &time_s, sizeof(time_s));
+
+        /* event 1: rising edge on GPIO 1 */
+        data[1]++;
+        time_us = 42;
+        APPEND_TO_ARRAY(data, index, &time_us, sizeof(time_us));
+        event.value = 1;
+        event.source = 1;
+        APPEND_TO_ARRAY(data, index, &event, sizeof(event));
+
+        /* event 2: PPS */
+        data[1]++;
+        time_us = 1000043;
+        APPEND_TO_ARRAY(data, index, &time_us, sizeof(time_us));
+        event.value = 1;
+        event.source = GPIO_SOURCE_PPS;
+        APPEND_TO_ARRAY(data, index, &event, sizeof(event));
+
+        expect_calls(oml_measures_start, 1);
+        expect_value(oml_measures_start, oml_config_file_path, NULL);
+        expect_value(oml_measures_start, print_measures, 0);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
+
+        expect_value(oml_measures_event, timestamp_s, 15);
+        expect_value(oml_measures_event, timestamp_us, 42);
+        expect_value(oml_measures_event, value, 1);
+        expect_string(oml_measures_event, name, "gpio1");
+
+        expect_value(oml_measures_event, timestamp_s, 16);
+        expect_value(oml_measures_event, timestamp_us, 43);
+        expect_value(oml_measures_event, value, 1);
+        expect_string(oml_measures_event, name, "pps");
+
+        expect_calls(oml_measures_event, 2);
+
+        int json_events = json_calls.event;
+        handle_measure_pkt(data, index);
+        ASSERT_EQ(json_events + 2, json_calls.event);
+        ASSERT_EQ(1u, json_calls.event_value);
+        ASSERT_STREQ("pps", json_calls.event_name);
+
+        // invalid length: event dropped
+        handle_measure_pkt(data, index - 1);
+        ASSERT_EQ(json_events + 2, json_calls.event);
+
         expect_calls(oml_measures_stop, 1);
         measures_handler_stop();
 }
@@ -467,7 +603,7 @@ TEST(handle_ack_pkt, power_poll_ack)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
 
         // PC
         data[2]  = 0;
@@ -533,14 +669,14 @@ TEST(init_measures_handler, test)
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, OML_CONFIG_PATH);
         expect_value(oml_measures_start, print_measures, 1);
-        measures_handler_start(1, OML_CONFIG_PATH);
+        measures_handler_start(1, OML_CONFIG_PATH, NULL, NULL, 0);
         expect_calls(oml_measures_stop, 1);
         measures_handler_stop();
 
         expect_calls(oml_measures_start, 1);
         expect_value(oml_measures_start, oml_config_file_path, NULL);
         expect_value(oml_measures_start, print_measures, 0);
-        measures_handler_start(0, NULL);
+        measures_handler_start(0, NULL, NULL, NULL, 0);
         expect_calls(oml_measures_stop, 1);
         measures_handler_stop();
 }

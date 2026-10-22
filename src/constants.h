@@ -52,6 +52,7 @@ enum frame_type {
      * CONFIG_SENSOR        = 0xC9,
      */
     CONFIG_CONSUMPTION   = 0xCC,
+    CONFIG_GPIO          = 0xCD,
 
 
     /*
@@ -65,6 +66,7 @@ enum frame_type {
     RADIO_MEAS_FRAME     = 0xF1,
     RADIO_SNIFFER_FRAME  = 0xF3,
     CONSUMPTION_FRAME    = 0xFC,
+    EVENT_FRAME          = 0xFE,
 
     LOGGER_FRAME         = 0xEE,  // log messages
 
@@ -97,6 +99,16 @@ enum mode {
     START = 0x1,
 };
 
+
+/* GPIO events config: lines mask, and source of the events */
+enum gpio_events {
+    GPIO_EVENT_PPS   = 1 << 0,
+    GPIO_EVENT_GPIO1 = 1 << 1,
+    GPIO_EVENT_GPIO2 = 1 << 2,
+
+    // source 0 is the PPS, source n the GPIO n
+    GPIO_SOURCE_PPS  = 0,
+};
 
 /* consumption config */
 enum power_measures {

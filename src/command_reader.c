@@ -139,6 +139,7 @@ struct dict_entry commands_d[] = {
     //{"config_fake_sensor", CONFIG_SENSOR},
 
     {"config_consumption_measure", CONFIG_CONSUMPTION},
+    {"config_gpio",                CONFIG_GPIO},
 
 
     {"test_radio_ping_pong", TEST_RADIO_PING_PONG},
@@ -155,10 +156,18 @@ struct dict_entry state_d[] = {
     {NULL, 0},
 };
 
+struct dict_entry gpio_d[] = {
+    {"pps",   GPIO_EVENT_PPS},
+    {"gpio1", GPIO_EVENT_GPIO1},
+    {"gpio2", GPIO_EVENT_GPIO2},
+    {NULL, 0},
+};
+
 static void *read_commands(void *attr);
 static void append_data(struct command_buffer *cmd_buff, void *data,
         size_t size);
 static uint32_t parse_channels_list(char *channels_list);
+static int parse_gpios_list(char *gpios_list, uint8_t *gpios_flag);
 
 
 static struct state {
@@ -366,6 +375,35 @@ static int cmd_radio_sniffer(char *cmd_str, struct command_buffer *cmd_buff,
 }
 
 
+static int cmd_gpio(char *cmd_str, struct command_buffer *cmd_buff,
+        struct command_description *command)
+{
+    /* cmd_str ==
+     * "config_gpio stop"
+     * "config_gpio start <gpios_list>"   gpios_list: pps,gpio1,gpio2
+     */
+
+    int ret = 0;
+    uint8_t state = 0;
+    uint8_t gpios_flag = 0;
+    char start_stop[8] = {0};
+    char gpios_list[64] = {0};
+
+    sscanf(cmd_str, command->fmt, start_stop, gpios_list);
+
+    // <start|stop>
+    ret |= get_val(start_stop, state_d, &state);
+    append_data(cmd_buff, &state, sizeof(uint8_t));
+
+    // <gpios_list>
+    if (state == START)
+        ret |= parse_gpios_list(gpios_list, &gpios_flag);
+    else
+        ret |= (gpios_list[0] != '\0');  // no list with stop
+    append_data(cmd_buff, &gpios_flag, sizeof(uint8_t));
+    return ret;
+}
+
 static int cmd_radio_pp(char *cmd_str, struct command_buffer *cmd_buff,
         struct command_description *command)
 {
@@ -411,6 +449,9 @@ struct command_description commands[] = {
     {"config_radio_measure %256s %i %i", 3, (cmd_fct_t)cmd_radio_measure},
     {"config_radio_sniffer %256s %i",    2, (cmd_fct_t)cmd_radio_sniffer},
     {"config_radio_stop",                0, (cmd_fct_t)cmd_no_args},
+
+    {"config_gpio %8s %64s",             2, (cmd_fct_t)cmd_gpio},
+    {"config_gpio %8s",                  1, (cmd_fct_t)cmd_gpio},
 
     {"set_time",                         0, (cmd_fct_t)cmd_set_time},
     {"set_node_id %8s %i",               2, (cmd_fct_t)cmd_set_node_id},
@@ -491,6 +532,23 @@ static uint32_t parse_channels_list(char *channels_list)
         chan = strtok(NULL, ",");
     }
     return channels_flag;
+}
+
+/* "pps,gpio1" -> GPIO_EVENT_PPS | GPIO_EVENT_GPIO1, error if empty or unknown */
+static int parse_gpios_list(char *gpios_list, uint8_t *gpios_flag)
+{
+    uint8_t gpio = 0;
+    char *name;
+
+    *gpios_flag = 0;
+    name = strtok(gpios_list, ",");
+    while (name != NULL) {
+        if (get_val(name, gpio_d, &gpio))
+            return 1;
+        *gpios_flag |= gpio;
+        name = strtok(NULL, ",");
+    }
+    return (*gpios_flag == 0);
 }
 
 int write_answer(unsigned char *data, size_t len)

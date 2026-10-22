@@ -273,6 +273,45 @@ TEST(test_parse_cmd, radio_sniffer)
 }
 
 
+TEST(test_parse_cmd, gpio)
+{
+        int ret;
+        struct command_buffer cmd_buff;
+        char cmd[256];
+
+        strcpy(cmd, "config_gpio start gpio1,gpio2");
+        ret = parse_cmd(cmd, &cmd_buff);
+        ASSERT_EQ(0, ret);
+        ASSERT_EQ(3, cmd_buff.u.s.len);
+        ASSERT_EQ(CONFIG_GPIO, cmd_buff.u.s.payload[0]);
+        ASSERT_EQ(START, cmd_buff.u.s.payload[1]);
+        ASSERT_EQ(GPIO_EVENT_GPIO1 | GPIO_EVENT_GPIO2, cmd_buff.u.s.payload[2]);
+
+        strcpy(cmd, "config_gpio start pps");
+        ret = parse_cmd(cmd, &cmd_buff);
+        ASSERT_EQ(0, ret);
+        ASSERT_EQ(GPIO_EVENT_PPS, cmd_buff.u.s.payload[2]);
+
+        strcpy(cmd, "config_gpio stop");
+        ret = parse_cmd(cmd, &cmd_buff);
+        ASSERT_EQ(0, ret);
+        ASSERT_EQ(3, cmd_buff.u.s.len);
+        ASSERT_EQ(STOP, cmd_buff.u.s.payload[1]);
+        ASSERT_EQ(0, cmd_buff.u.s.payload[2]);
+
+        // no GPIO, unknown GPIO, list with stop
+        strcpy(cmd, "config_gpio start");
+        ASSERT_NE(0, parse_cmd(cmd, &cmd_buff));
+        strcpy(cmd, "config_gpio start gpio3");
+        ASSERT_NE(0, parse_cmd(cmd, &cmd_buff));
+        strcpy(cmd, "config_gpio start gpio1,unknown");
+        ASSERT_NE(0, parse_cmd(cmd, &cmd_buff));
+        strcpy(cmd, "config_gpio stop gpio1");
+        ASSERT_NE(0, parse_cmd(cmd, &cmd_buff));
+        strcpy(cmd, "config_gpio restart gpio1");
+        ASSERT_NE(0, parse_cmd(cmd, &cmd_buff));
+}
+
 TEST(test_parse_cmd, test_commands)
 {
         int ret;
