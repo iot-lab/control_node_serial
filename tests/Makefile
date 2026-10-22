@@ -37,7 +37,10 @@ DIRS         = $(OBJDIR) $(BINDIR) $(RESULTDIR)
 SRCS         = $(wildcard $(SRCDIR)/*.c)
 SRCTESTS     = $(sort $(wildcard *.c) empty_test.c)
 TESTS        = $(SRCTESTS:%.c=$(BINDIR)/%)
-TEST_RESULTS = $(SRCTESTS:%.c=$(RESULTDIR)/%.xml)
+# serial_with_real_serial_test requires a PTY (socat) and crashes under
+# Valgrind: it is built but not run.
+SRCTESTS_RUN = $(filter-out serial_with_real_serial_test.c, $(SRCTESTS))
+TEST_RESULTS = $(SRCTESTS_RUN:%.c=$(RESULTDIR)/%.xml)
 
 CMOCKA_OBJS = $(OBJDIR)/cmocka.o
 
@@ -100,7 +103,7 @@ realclean: clean
 	rm -rf $(RESULTDIR) empty_test.c
 
 $(CMOCKA_OBJS) : $(OBJDIR)/%.o: $(CMOCKA_DIR)/src/%.c $(CMOCKA_DIR)/include/%.h
-	$(call quiet-cmd, $(CXX) -c $(COV) $(CFLAGS) $< -o $@, "  CXX   $@")
+	$(call quiet-cmd, $(CXX) -c $(COV) $(CFLAGS) -Wno-literal-suffix $< -o $@, "  CXX   $@")
 
 GTEST_HEADERS  = $(GTEST_DIR)/include/gtest/*.h
 GTEST_HEADERS += $(GTEST_DIR)/include/gtest/internal/*.h

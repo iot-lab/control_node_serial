@@ -251,8 +251,8 @@ static void handle_ack_pkt(uint8_t *data, size_t len)
         case SET_TIME:
             gettimeofday(&time_ack, NULL);
             timeval_substract(&time_diff, &time_ack, &set_time_ref);
-            PRINT_MSG("config_ack set_time %lu.%06lu\n",
-                    time_diff.tv_sec, time_diff.tv_usec);
+            PRINT_MSG("config_ack set_time %lld.%06lld\n",
+                    (long long)time_diff.tv_sec, (long long)time_diff.tv_usec);
             timerclear(&set_time_ref);
             break;
         case CONFIG_CONSUMPTION:

@@ -20,6 +20,7 @@ jobs:
     - name: Build and test
       run: |
         docker run --rm                             \
+          --ulimit nofile=1024:1024                 \
           -v $(pwd):/shared                         \
           control-node-serial                       \
           make realclean coverage

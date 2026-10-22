@@ -45,6 +45,7 @@ int start_socat()
         }
         execvp("socat", args);
         perror("");
+        return -1;
 }
 
 
@@ -63,6 +64,7 @@ void *write_data_thread(void *attr)
         for (int i = 0; i < number_packets; i++) {
                 write(fd, data, 256+2);
         }
+        return NULL;
 }
 static volatile int received_packets = 0;
 void handle_pkt(struct pkt *packet)
