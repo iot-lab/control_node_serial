@@ -62,7 +62,7 @@ run: all $(TEST_RESULTS)
 # Root: the repository; only the gcda files of the tests (.) and the code
 # of src/. A root above the repository is the filesystem root in a
 # container mounting it on /shared: gcovr then walks /proc and fails.
-GCOVRFLAGS  = --root .. --filter ../src/ .
+GCOVRFLAGS  = --root .. --filter ../src/ --exclude-throw-branches .
 coverage: run gcovr $(RESULTDIR)/c_code_coverage.xml
 	$(call quiet-cmd, gcovr $(GCOVRFLAGS) , "  GCOV  STDOUT")
 	$(call quiet-cmd, gcovr $(GCOVRFLAGS) -b , "  GCOV  STDOUT")

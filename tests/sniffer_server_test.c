@@ -28,9 +28,56 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+#include <sys/syscall.h>
+
 #include "sniffer_server.c"
 
 #define TEST_PORT 30123
+
+
+/*
+ * System calls failing on demand: the wrappers call the system call
+ * directly, the tests use them too (connect_client)
+ */
+static int fail_socket = 0, fail_setsockopt = 0, fail_listen = 0,
+           fail_accept = 0;
+
+int socket(int domain, int type, int protocol)
+{
+        if (fail_socket) {
+                errno = EMFILE;
+                return -1;
+        }
+        return (int)syscall(SYS_socket, domain, type, protocol);
+}
+
+int setsockopt(int fd, int level, int name, const void *value, socklen_t len)
+{
+        if (fail_setsockopt && level == SOL_SOCKET && name == SO_REUSEADDR) {
+                errno = EINVAL;
+                return -1;
+        }
+        return (int)syscall(SYS_setsockopt, fd, level, name, value, len);
+}
+
+int listen(int fd, int backlog)
+{
+        if (fail_listen) {
+                errno = EADDRINUSE;
+                return -1;
+        }
+        return (int)syscall(SYS_listen, fd, backlog);
+}
+
+int accept(int fd, struct sockaddr *addr, socklen_t *len)
+{
+        if (fail_accept) {
+                fail_accept = 0;  // once
+                errno = ECONNABORTED;
+                return -1;
+        }
+        return (int)syscall(SYS_accept, fd, addr, len);
+}
 
 
 static int connect_client(void)
@@ -211,4 +258,90 @@ TEST_F(sniffer_server, slow_client)
     }
     ASSERT_EQ(sent, received);
     close(client);
+}
+
+
+TEST_F(sniffer_server, stop_with_a_client)
+{
+        int client = connect_client();
+        ASSERT_GE(client, 0);
+        wait_connected();
+        sniffer_server_stop();
+        ASSERT_EQ(-1, sniffer_state.connect_fd);
+        // the client sees the end of the connection
+        uint8_t buf[8];
+        ASSERT_EQ(0, recv_packet(client, buf, sizeof(buf)));
+        close(client);
+        // TearDown stops it again: nothing to do
+}
+
+
+TEST_F(sniffer_server, packets_dropped_while_full)
+{
+        // 1 byte packets are never cut: the full socket buffer drops them
+        const uint8_t pkt[1] = {'E'};
+        int client = connect_client();
+        ASSERT_GE(client, 0);
+        wait_connected();
+        int small = 4096;
+        setsockopt(sniffer_state.connect_fd, SOL_SOCKET, SO_SNDBUF, &small,
+                sizeof(small));
+        for (int i = 0; i < 1000000 && sniffer_state.dropped == 0; i++)
+                sniffer_server_send_packet(pkt, sizeof(pkt));
+        ASSERT_GT(sniffer_state.dropped, 0u);
+        ASSERT_EQ(0u, sniffer_server_send_packet(pkt, sizeof(pkt)));
+        // the drops are logged when the client leaves
+        close(client);
+        int next = connect_client_retry();
+        ASSERT_GE(next, 0);
+        close(next);
+}
+
+
+TEST(sniffer_server_socket, creation_errors)
+{
+        sniffer_port = TEST_PORT;
+        fail_socket = 1;
+        ASSERT_EQ(-1, create_server_socket());
+        fail_socket = 0;
+
+        fail_setsockopt = 1;
+        ASSERT_EQ(-1, create_server_socket());
+        fail_setsockopt = 0;
+
+        fail_listen = 1;
+        ASSERT_EQ(-1, create_server_socket());
+        ASSERT_EQ(1, sniffer_server_start());
+        fail_listen = 0;
+}
+
+
+TEST_F(sniffer_server, accept_error_then_client)
+{
+        // a failed accept: the connection stays in the listen queue, the
+        // next accept of the server thread takes it
+        fail_accept = 1;
+        int client = connect_client();
+        ASSERT_GE(client, 0);
+        wait_connected();
+        ASSERT_GE(sniffer_state.connect_fd, 0);
+        ASSERT_EQ(0, fail_accept);
+        close(client);
+}
+
+
+TEST_F(sniffer_server, server_socket_created_again_after_failure)
+{
+        // the client leaves while the server socket can't be created: the
+        // thread retries a second later
+        int client = connect_client();
+        ASSERT_GE(client, 0);
+        wait_connected();
+        fail_socket = 1;
+        close(client);
+        usleep(300000);
+        fail_socket = 0;
+        client = connect_client_retry();
+        ASSERT_GE(client, 0);
+        close(client);
 }

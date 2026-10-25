@@ -50,6 +50,68 @@ TEST(receive_data, bad_return_value_for_read)
 }
 
 
+/* Packets given to the handler by the parser */
+static unsigned char handled[8][256];
+static size_t handled_len[8];
+static int handled_count = 0;
+static void handle_pkt_mock(struct pkt *packet)
+{
+        memcpy(handled[handled_count], packet->data, packet->len);
+        handled_len[handled_count] = packet->len;
+        handled_count++;
+}
+
+TEST(receive_data, packets_split_over_reads)
+{
+        // garbage, then two packets: 3 bytes, then 2 bytes cut over reads
+        unsigned char first[] = {0x00, 0x42, sync_byte, 3, 'a', 'b', 'c',
+                sync_byte, 2, 'd'};
+        unsigned char second[] = {'e', 0x13};
+        state = STATE_IDLE;
+        handled_count = 0;
+
+        read_ret = sizeof(first);
+        ASSERT_EQ((int)sizeof(first),
+                  receive_data(0, first, sizeof(first), handle_pkt_mock));
+        ASSERT_EQ(1, handled_count);
+        ASSERT_EQ(3u, handled_len[0]);
+        ASSERT_EQ(0, memcmp("abc", handled[0], 3));
+        ASSERT_EQ(STATE_GET_PAYLOAD, state);
+
+        read_ret = sizeof(second);
+        receive_data(0, second, sizeof(second), handle_pkt_mock);
+        ASSERT_EQ(2, handled_count);
+        ASSERT_EQ(2u, handled_len[1]);
+        ASSERT_EQ(0, memcmp("de", handled[1], 2));
+        // trailing byte without sync: dropped
+        ASSERT_EQ(STATE_IDLE, state);
+}
+
+TEST(parse_rx_data, no_sync_byte_dropped)
+{
+        unsigned char data[] = {0x01, 0x02, 0x03};
+        state = STATE_IDLE;
+        handled_count = 0;
+        parse_rx_data(data, sizeof(data), handle_pkt_mock);
+        ASSERT_EQ(0, handled_count);
+        ASSERT_EQ(STATE_IDLE, state);
+}
+
+TEST(parse_rx_data, length_byte_alone)
+{
+        // sync and length in a read, the payload in the next one
+        unsigned char head[] = {sync_byte, 1};
+        unsigned char payload[] = {'z'};
+        state = STATE_IDLE;
+        handled_count = 0;
+        parse_rx_data(head, sizeof(head), handle_pkt_mock);
+        ASSERT_EQ(STATE_GET_PAYLOAD, state);
+        parse_rx_data(payload, sizeof(payload), handle_pkt_mock);
+        ASSERT_EQ(1, handled_count);
+        ASSERT_EQ('z', handled[0][0]);
+}
+
+
 // for coverage
 TEST(parse_rx_data, case_default_coverage)
 {
@@ -92,7 +154,7 @@ int cfsetspeed(struct termios *termios_p, speed_t speed)
 }
 
 static int tcsetattr_ret = -1;
-int tcsetattr(int fd, struct termios *termios_p)
+int tcsetattr(int fd, int optional_actions, const struct termios *termios_p)
 {
         return tcsetattr_ret;
 }
@@ -125,6 +187,13 @@ TEST(configure_tty, all_error_cases)
         // error on tcsetattr_ret
         ret = configure_tty("utils/dummy_tty_for_tests");
         ASSERT_EQ(-5, ret);
+
+        tcsetattr_ret = 0;
+        // configured: the file descriptor (of the real open: the open mock
+        // above doesn't have its variadic signature)
+        ret = configure_tty("utils/dummy_tty_for_tests");
+        ASSERT_GE(ret, 0);
+        close(ret);
 }
 
 

@@ -288,3 +288,60 @@ TEST(json_measures, streaming_downsampled)
         close(client);
         close(server);
 }
+
+TEST(json_measures, address_errors)
+{
+        // longer than the host buffer
+        std::string addr(300, 'a');
+        addr += ":5170";
+        ASSERT_EQ(-1, json_measures_start(NULL, addr.c_str(), 0));
+        ASSERT_EQ(0, json_state.started);
+
+        // a port name, not a number (AI_NUMERICSERV): no connection, the
+        // lines are dropped, the measures go on
+        ASSERT_EQ(0, json_measures_start(NULL, "127.0.0.1:http", 0));
+        ASSERT_EQ(0, json_state.connected);
+        json_measures_consumption(15, 0, 0.25, NAN, NAN);
+        ASSERT_EQ(0, json_measures_stop());
+}
+
+TEST(json_measures, radio_and_sniffer_files)
+{
+        const char *paths[JSON_STREAMS_NUM] = {NULL};
+        paths[JSON_RADIO] = TMP_DIR "/json_measures_radio.jsonl";
+        paths[JSON_SNIFFER] = TMP_DIR "/json_measures_sniffer.jsonl";
+        unlink(paths[JSON_RADIO]);
+        unlink(paths[JSON_SNIFFER]);
+
+        ASSERT_EQ(0, json_measures_start(paths, NULL, 0));
+        json_measures_radio(15, 1, 21, -42);
+        json_measures_sniffer(15, 2, 11, -91, 255, 1, 12);
+        // no consumption file: dropped
+        json_measures_consumption(15, 3, 0.25, NAN, NAN);
+        ASSERT_EQ(0, json_measures_stop());
+
+        ASSERT_EQ("{\"timestamp_s\":15,\"timestamp_us\":1,\"channel\":21,"
+                  "\"rssi\":-42}\n", read_file(paths[JSON_RADIO]));
+        std::string sniffer = read_file(paths[JSON_SNIFFER]);
+        ASSERT_EQ(1, std::count(sniffer.begin(), sniffer.end(), '\n'));
+        ASSERT_NE(std::string::npos, sniffer.find("\"lqi\":255"));
+
+        unlink(paths[JSON_RADIO]);
+        unlink(paths[JSON_SNIFFER]);
+}
+
+TEST(json_measures, periodic_flush)
+{
+        const char *paths[JSON_STREAMS_NUM] = {NULL};
+        paths[JSON_EVENT] = TMP_DIR "/json_measures_flush.jsonl";
+        unlink(paths[JSON_EVENT]);
+
+        ASSERT_EQ(0, json_measures_start(paths, NULL, 0));
+        // the last flush was a period ago: this line is flushed at once
+        json_state.last_flush -= FLUSH_PERIOD_S;
+        json_measures_event(15, 1, 1, "gpio1");
+        ASSERT_EQ("{\"timestamp_s\":15,\"timestamp_us\":1,\"value\":1,"
+                  "\"name\":\"gpio1\"}\n", read_file(paths[JSON_EVENT]));
+        ASSERT_EQ(0, json_measures_stop());
+        unlink(paths[JSON_EVENT]);
+}
