@@ -59,8 +59,10 @@ empty_test.c: $(wildcard $(SRCDIR)/*.c) $(SRCS)
 
 run: all $(TEST_RESULTS)
 
-# gcovr_root_dir/control_node_serial/tests
-GCOVRFLAGS  = --root '../../' -e '.*/tests'
+# Root: the repository; only the gcda files of the tests (.) and the code
+# of src/. A root above the repository is the filesystem root in a
+# container mounting it on /shared: gcovr then walks /proc and fails.
+GCOVRFLAGS  = --root .. --filter ../src/ .
 coverage: run gcovr $(RESULTDIR)/c_code_coverage.xml
 	$(call quiet-cmd, gcovr $(GCOVRFLAGS) , "  GCOV  STDOUT")
 	$(call quiet-cmd, gcovr $(GCOVRFLAGS) -b , "  GCOV  STDOUT")
