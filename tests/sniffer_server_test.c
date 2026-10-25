@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
@@ -160,4 +161,54 @@ TEST(sniffer_server_start, port_in_use)
     close(fd);
     // Not started: stop does nothing
     sniffer_server_stop();
+}
+
+
+TEST_F(sniffer_server, slow_client)
+{
+    uint8_t pkt[120];
+    memset(pkt, 'x', sizeof(pkt));
+    memcpy(pkt, "EX\2", 3);
+
+    int client = connect_client();
+    ASSERT_GE(client, 0);
+    wait_connected();
+    int small = 4096;
+    setsockopt(sniffer_state.connect_fd, SOL_SOCKET, SO_SNDBUF, &small,
+            sizeof(small));
+
+    // The client doesn't read: the sends don't block, packets are dropped
+    // or the client is disconnected when one would be cut
+    size_t sent = 0;
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int i = 0; i < 20000; i++)
+        sent += sniffer_server_send_packet(pkt, sizeof(pkt));
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    ASSERT_LT(end.tv_sec - start.tv_sec, 2);
+    ASSERT_LT(sent, 20000 * sizeof(pkt));
+    ASSERT_GT(sent, 0u);
+
+    // What the client gets is whole packets only
+    uint8_t buf[sizeof(pkt)];
+    size_t received = 0;
+    for (;;) {
+        size_t got = 0;
+        while (got < sizeof(buf)) {
+            ssize_t ret = recv_packet(client, buf + got, sizeof(buf) - got);
+            if (ret <= 0)
+                break;
+            got += ret;
+        }
+        if (got < sizeof(buf)) {
+            ASSERT_EQ(0u, got);
+            break;
+        }
+        ASSERT_EQ(0, memcmp(pkt, buf, sizeof(pkt)));
+        received += got;
+        if (received == sent)
+            break;
+    }
+    ASSERT_EQ(sent, received);
+    close(client);
 }

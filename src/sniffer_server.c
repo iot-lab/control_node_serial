@@ -47,8 +47,10 @@ static struct {
     // Connected client, -1 without. Protected by 'lock': the packets are
     // sent by the measures thread.
     int connect_fd;
+    // Packets dropped for the connected client (its buffer was full)
+    unsigned long dropped;
     pthread_mutex_t lock;
-} sniffer_state = {0, 0, -1, -1, PTHREAD_MUTEX_INITIALIZER};
+} sniffer_state = {0, 0, -1, -1, 0, PTHREAD_MUTEX_INITIALIZER};
 
 // Variable for the tests
 static uint16_t sniffer_port = SNIFFER_PORT;
@@ -196,32 +198,45 @@ static void *sniffer_thread(void *attr)
 
         pthread_mutex_lock(&sniffer_state.lock);
         sniffer_state.connect_fd = fd;
+        sniffer_state.dropped = 0;
         pthread_mutex_unlock(&sniffer_state.lock);
 
         wait_client_closed(fd);
 
         pthread_mutex_lock(&sniffer_state.lock);
-        // A failed send may already have closed it
-        if (sniffer_state.connect_fd == fd) {
-            close(fd);
-            sniffer_state.connect_fd = -1;
-        }
+        close(fd);
+        sniffer_state.connect_fd = -1;
+        if (sniffer_state.dropped)
+            PRINT_ERROR("sniffer: %lu packets dropped, client too slow\n",
+                    sniffer_state.dropped);
         pthread_mutex_unlock(&sniffer_state.lock);
     }
     return NULL;
 }
 
 
+/*
+ * Called by the measures thread: never blocks, a client that doesn't read
+ * must not delay the measures. A packet that doesn't fit in the socket
+ * buffer is dropped for the client. A packet sent in part would cut the
+ * ZEP stream: the client is disconnected instead.
+ */
 size_t sniffer_server_send_packet(const uint8_t *data, size_t len)
 {
     ssize_t ret = 0;
 
     pthread_mutex_lock(&sniffer_state.lock);
     if (sniffer_state.connect_fd >= 0) {
-        ret = send(sniffer_state.connect_fd, data, len, MSG_NOSIGNAL);
-        if (ret == -1) {
-            // Connection closed on client side: the server thread sees it
-            // too, and opens the server socket again
+        ret = send(sniffer_state.connect_fd, data, len,
+                MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (ret == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            sniffer_state.dropped++;
+            ret = 0;
+        } else if (ret == -1 || (size_t)ret != len) {
+            // Closed by the client, or packet cut: the server thread sees
+            // the end of the connection and opens the server socket again
+            if (ret != -1)
+                PRINT_ERROR("sniffer: client too slow, disconnected\n");
             shutdown(sniffer_state.connect_fd, SHUT_RDWR);
             ret = 0;
         }
