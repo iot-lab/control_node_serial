@@ -44,6 +44,14 @@ Each output is optional, they can be used together:
 
 * `-d`: print the measures on stderr
 
+Radio sniffer
+-------------
+
+The sniffed packets (ZEP v2: header with channel, RSSI, LQI and NTP time,
+then the 802.15.4 frame) are sent to a TCP client on port 30000. One
+client at a time, as the serial redirection: while a client is connected,
+the other connections are refused; the port accepts again when it leaves.
+
 The files are flushed every second, and closed on exit, SIGTERM and SIGINT
 included.
 
