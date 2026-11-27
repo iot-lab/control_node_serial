@@ -457,7 +457,8 @@ TEST_F(test_handle_oml_measure, handle_event_packet)
         expect_value(oml_measures_event, timestamp_s, 15);
         expect_value(oml_measures_event, timestamp_us, 42);
         expect_value(oml_measures_event, value, 1);
-        expect_string(oml_measures_event, name, "gpio1");
+        // control node line 1: gpio0
+        expect_string(oml_measures_event, name, "gpio0");
 
         expect_value(oml_measures_event, timestamp_s, 16);
         expect_value(oml_measures_event, timestamp_us, 43);

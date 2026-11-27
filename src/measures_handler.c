@@ -146,11 +146,12 @@ static void event_handler(uint8_t *buf, struct timeval *time)
     char name[16];
     memcpy(&event, buf, sizeof(event));
 
-    // source 0 is the PPS, source n the GPIO n
+    // source 0 is the PPS, source n the control node line n, named
+    // gpio<n-1> as in the profiles and the inventory (names from gpio0)
     if (event.source == GPIO_SOURCE_PPS)
         snprintf(name, sizeof(name), "pps");
     else
-        snprintf(name, sizeof(name), "gpio%u", event.source);
+        snprintf(name, sizeof(name), "gpio%u", event.source - 1u);
 
     oml_measures_event(time->tv_sec, time->tv_usec, event.value, name);
     json_measures_event(time->tv_sec, time->tv_usec, event.value, name);
