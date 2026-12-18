@@ -6,8 +6,9 @@
 
 use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use control_node_serial::commands::{SetTimeRef, parse_cmd};
 use control_node_serial::frame::FrameParser;
@@ -16,17 +17,38 @@ use control_node_serial::outputs::{Outputs, strerror};
 use control_node_serial::sniffer::{SNIFFER_PORT, SnifferServer};
 use control_node_serial::{args, print_error, print_msg, serial};
 
+/// Wait for the outputs at exit, below the 5 s after which the gateway kills
+const EXIT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
 static OUTPUTS: OnceLock<Arc<Mutex<Outputs>>> = OnceLock::new();
 
 /// Exit with the outputs flushed and closed, from any thread (the atexit
 /// handler of the C code)
 fn exit(code: i32) -> ! {
     if let Some(outputs) = OUTPUTS.get() {
-        // a panicked holder leaves the lock poisoned: close anyway
-        let mut o = outputs.lock().unwrap_or_else(|e| e.into_inner());
-        o.stop();
+        // The reader thread holds the lock while it writes a measure, and
+        // that write blocks when nobody reads stderr: wait for the lock a
+        // limited time, then exit without the flush rather than hang
+        let deadline = Instant::now() + EXIT_LOCK_TIMEOUT;
+        loop {
+            match outputs.try_lock() {
+                Ok(mut o) => {
+                    o.stop();
+                    break;
+                }
+                // a panicked holder leaves the lock poisoned: close anyway
+                Err(TryLockError::Poisoned(e)) => {
+                    e.into_inner().stop();
+                    break;
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => break,
+            }
+        }
     }
-    let _ = std::io::stderr().flush();
+    // no stderr flush: unbuffered, and its lock may be held by a blocked write
     std::process::exit(code);
 }
 
