@@ -1,0 +1,10 @@
+# Static binaries for the gateways (Raspberry Pi 2: Cortex-A7, A8:
+# Cortex-A8, so no target-cpu), linked by the linker of the Rust toolchain:
+# no cross C toolchain needed
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]
