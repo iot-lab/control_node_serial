@@ -1,0 +1,18 @@
+[package]
+name = "control_node_serial"
+version = "2.0.0-dev"
+edition = "2024"
+license = "CECILL-2.1"
+description = "IoT-LAB gateway side of the control node: commands, measures (OML, JSON lines, streaming), radio sniffer"
+publish = false
+
+[[bin]]
+name = "control_node_serial_interface"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true

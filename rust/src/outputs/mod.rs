@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2015-2026 Inria
+// SPDX-License-Identifier: CECILL-2.1
+
+//! Outputs of the measures: OML files, JSON lines files and streaming, and
+//! the measures printed on stderr in debug mode
+
+pub mod json;
+pub mod oml;
+
+use crate::numfmt::fmt_f;
+use crate::print_error;
+
+/// Message of an OS error as strerror (without Rust's " (os error n)")
+pub fn strerror(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        // SAFETY: strerror returns a static string for any errno
+        Some(code) => unsafe { std::ffi::CStr::from_ptr(libc::strerror(code)) }
+            .to_string_lossy()
+            .into_owned(),
+        None => e.to_string(),
+    }
+}
+
+#[derive(Default)]
+pub struct Outputs {
+    pub oml: Option<oml::OmlOutputs>,
+    pub json: Option<json::JsonOutputs>,
+    pub print: bool,
+}
+
+fn print_measure(msg: &str) {
+    eprint!("measures_debug: {msg}");
+}
+
+impl Outputs {
+    /// Start the outputs. An OML error is printed and OML left out, as in
+    /// the C code; Err if a JSON output can't be started.
+    pub fn start(
+        print: bool,
+        oml_config_path: Option<&str>,
+        json_paths: &[Option<String>; 4],
+        socket_addr: Option<&str>,
+        period_ms: u32,
+    ) -> Result<Outputs, ()> {
+        let oml = oml_config_path.and_then(|path| {
+            let config = std::fs::read_to_string(path)
+                .map_err(|e| strerror(&e))
+                .and_then(|xml| oml::OmlConfig::parse(&xml));
+            match config.and_then(|c| oml::OmlOutputs::start(&c).map_err(|e| strerror(&e))) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    print_error(&format!("omlc_init failed: -1: {e}\n"));
+                    None
+                }
+            }
+        });
+        let json = json::JsonOutputs::start(json_paths, socket_addr, period_ms)?;
+        Ok(Outputs {
+            oml,
+            json: Some(json),
+            print,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(oml) = &mut self.oml {
+            oml.flush();
+        }
+        self.oml = None;
+        if let Some(json) = &mut self.json {
+            json.stop();
+        }
+        self.json = None;
+        self.print = false;
+    }
+
+    pub fn consumption(&mut self, sec: u32, usec: u32, p: f64, v: f64, c: f64) {
+        if let Some(oml) = &mut self.oml {
+            oml.consumption(sec, usec, p, v, c);
+        }
+        if self.print {
+            print_measure(&format!(
+                "consumption_measure {sec}.{usec:06} {} {} {}\n",
+                fmt_f(p),
+                fmt_f(v),
+                fmt_f(c)
+            ));
+        }
+        if let Some(json) = &mut self.json {
+            json.consumption(sec, usec, p, v, c);
+        }
+    }
+
+    pub fn radio(&mut self, sec: u32, usec: u32, channel: u32, rssi: i32) {
+        if let Some(oml) = &mut self.oml {
+            oml.radio(sec, usec, channel, rssi);
+        }
+        if self.print {
+            print_measure(&format!("radio_measure {sec}.{usec:06} {channel} {rssi}\n"));
+        }
+        if let Some(json) = &mut self.json {
+            json.radio(sec, usec, channel, rssi);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sniffer(
+        &mut self,
+        sec: u32,
+        usec: u32,
+        channel: u32,
+        rssi: i32,
+        lqi: u32,
+        crc_ok: bool,
+        length: u32,
+    ) {
+        if let Some(oml) = &mut self.oml {
+            oml.sniffer(sec, usec, channel, rssi, lqi, crc_ok, length);
+        }
+        if self.print {
+            let crc = if crc_ok { "crc_ok" } else { "crc_error" };
+            print_measure(&format!(
+                "sniffer {sec}.{usec:06} {channel} {rssi} {lqi} {crc} {length}\n"
+            ));
+        }
+        if let Some(json) = &mut self.json {
+            json.sniffer(sec, usec, channel, rssi, lqi, crc_ok, length);
+        }
+    }
+
+    pub fn event(&mut self, sec: u32, usec: u32, value: u32, name: &str) {
+        if let Some(oml) = &mut self.oml {
+            oml.event(sec, usec, value, name);
+        }
+        if self.print {
+            print_measure(&format!("event {sec}.{usec:06} {value} {name}\n"));
+        }
+        if let Some(json) = &mut self.json {
+            json.event(sec, usec, value, name);
+        }
+    }
+}
