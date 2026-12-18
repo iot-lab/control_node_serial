@@ -123,7 +123,7 @@ impl Decoder {
             let m = &data[at + 4..at + 4 + meas_size];
             match data[0] {
                 CONSUMPTION_FRAME => {
-                    let mut vals = m.chunks_exact(4).map(|b| f32_le(b) as f64);
+                    let mut vals = m.as_chunks::<4>().0.iter().map(|b| f32_le(b) as f64);
                     let cfg = &self.consumption;
                     let p = if cfg.p {
                         vals.next().unwrap_or(f64::NAN)

@@ -35,6 +35,7 @@ fn print_measure(msg: &str) {
 impl Outputs {
     /// Start the outputs. An OML error is printed and OML left out, as in
     /// the C code; Err if a JSON output can't be started.
+    #[allow(clippy::result_unit_err)] // the error is printed
     pub fn start(
         print: bool,
         oml_config_path: Option<&str>,

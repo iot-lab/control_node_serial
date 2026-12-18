@@ -53,7 +53,7 @@ pub fn monotonic_s() -> i64 {
     };
     // SAFETY: valid pointer to a timespec
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as i64
+    ts.tv_sec
 }
 
 #[cfg(test)]

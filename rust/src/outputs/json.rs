@@ -304,6 +304,7 @@ pub struct JsonOutputs {
 impl JsonOutputs {
     /// Files of the streams and streaming socket; Err after an error
     /// message if one can't be started
+    #[allow(clippy::result_unit_err)] // the error is printed
     pub fn start(
         paths: &[Option<String>; 4],
         socket_addr: Option<&str>,
@@ -344,16 +345,16 @@ impl JsonOutputs {
     }
 
     fn output(&mut self, stream: usize, file_line: &str, stream_line: &str) {
-        if let Some(f) = &mut self.files[stream] {
-            if !file_line.is_empty() {
-                let _ = f.write_all(file_line.as_bytes());
-                self.flush(false);
-            }
+        if let Some(f) = &mut self.files[stream]
+            && !file_line.is_empty()
+        {
+            let _ = f.write_all(file_line.as_bytes());
+            self.flush(false);
         }
-        if let Some(socket) = &mut self.socket {
-            if !stream_line.is_empty() {
-                socket.send(stream_line);
-            }
+        if let Some(socket) = &mut self.socket
+            && !stream_line.is_empty()
+        {
+            socket.send(stream_line);
         }
     }
 
@@ -472,10 +473,10 @@ impl JsonOutputs {
             mean[1],
             mean[2],
         );
-        if let Some(socket) = &mut self.socket {
-            if !line.is_empty() {
-                socket.send(&line);
-            }
+        if let Some(socket) = &mut self.socket
+            && !line.is_empty()
+        {
+            socket.send(&line);
         }
     }
 
