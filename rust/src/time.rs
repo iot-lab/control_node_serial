@@ -53,7 +53,9 @@ pub fn monotonic_s() -> i64 {
     };
     // SAFETY: valid pointer to a timespec
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec
+    // time_t is 32 bit on some targets (musl armhf)
+    #[allow(clippy::useless_conversion)]
+    i64::from(ts.tv_sec)
 }
 
 #[cfg(test)]
