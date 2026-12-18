@@ -162,9 +162,39 @@ struct Stream {
     seqno: u32,
 }
 
+/// A file is created, header included, at its first measure (as liboml2:
+/// a stream without measures leaves no file)
 struct Writer {
-    file: BufWriter<File>,
+    path: String,
+    header: String,
+    file: Option<BufWriter<File>>,
+    failed: bool,
     streams: Vec<Stream>,
+}
+
+impl Writer {
+    fn write(&mut self, line: &str) {
+        if self.file.is_none() && !self.failed {
+            match File::create(&self.path) {
+                Ok(f) => {
+                    let mut f = BufWriter::with_capacity(4096, f);
+                    let _ = f.write_all(self.header.as_bytes());
+                    self.file = Some(f);
+                }
+                Err(e) => {
+                    self.failed = true;
+                    crate::print_error(&format!(
+                        "OML file {}: {}\n",
+                        self.path,
+                        crate::outputs::strerror(&e)
+                    ));
+                }
+            }
+        }
+        if let Some(f) = &mut self.file {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
 }
 
 pub struct OmlOutputs {
@@ -178,7 +208,6 @@ impl OmlOutputs {
         let now = TimeVal::now();
         let mut writers = Vec::new();
         for (n, collect) in config.collects.iter().enumerate() {
-            let mut file = BufWriter::with_capacity(4096, File::create(&collect.path)?);
             let mut header = format!(
                 "protocol: 5\ndomain: {}\nstart-time: {}\nsender-id: {}\napp-name: {APP_NAME}\n",
                 config.exp_id, now.sec, config.id
@@ -200,9 +229,13 @@ impl OmlOutputs {
                 streams.push(Stream { mp, seqno: 0 });
             }
             header.push_str("content: text\n\n");
-            file.write_all(header.as_bytes())?;
-            file.flush()?;
-            writers.push(Writer { file, streams });
+            writers.push(Writer {
+                path: collect.path.clone(),
+                header,
+                file: None,
+                failed: false,
+                streams,
+            });
         }
         Ok(OmlOutputs {
             writers,
@@ -215,16 +248,19 @@ impl OmlOutputs {
     pub fn inject(&mut self, mp: usize, values: &[String]) {
         let time = TimeVal::now().as_secs_f64() - self.start;
         for w in &mut self.writers {
+            let mut lines = String::new();
             for s in w.streams.iter_mut().filter(|s| s.mp == mp) {
                 s.seqno += 1;
-                let line = format!(
+                lines.push_str(&format!(
                     "{}\t{}\t{}\t{}\n",
                     fmt_f(time),
                     mp + 1,
                     s.seqno,
                     values.join("\t")
-                );
-                let _ = w.file.write_all(line.as_bytes());
+                ));
+            }
+            if !lines.is_empty() {
+                w.write(&lines);
             }
         }
         let now = monotonic_s();
@@ -236,7 +272,9 @@ impl OmlOutputs {
 
     pub fn flush(&mut self) {
         for w in &mut self.writers {
-            let _ = w.file.flush();
+            if let Some(f) = &mut w.file {
+                let _ = f.flush();
+            }
         }
     }
 
@@ -401,7 +439,8 @@ mod tests {
                 .unwrap()
                 .ends_with("\t4\t1\t5\t6\t1\tgpio1")
         );
-        assert!(!read("radio.oml").contains("\t2\t1\t"));
+        // no radio measure: no file, as liboml2
+        assert!(!dir.join("radio.oml").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
