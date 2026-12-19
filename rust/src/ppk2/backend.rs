@@ -33,6 +33,64 @@ const PULSE_MATCH_S: f64 = 0.3;
 /// Differences between the samples counted and the pulse times below this
 /// are the dating error, not losses
 const LOSS_THRESHOLD: i64 = 10;
+/// The pulses are 1 s apart and 100 ms high: a D7 rise closer than this
+/// to the last pulse rise is noise on the line (seen at the falling edge
+/// on custom-2), not a pulse, in samples (0.5 s)
+const PULSE_HOLDOFF_SAMPLES: u64 = 50_000;
+/// The PPK2 counter wraps at 64: it misses losses of whole multiples of
+/// 64 samples only, the others are counted already
+const COUNTER_WRAP: i64 = 64;
+
+/// What a pulse says about the samples counted since the previous one
+#[derive(Debug, PartialEq)]
+enum PulseCheck {
+    /// Agrees with the count, within the dating error
+    Ok,
+    /// Samples lost in whole multiples of 64, missed by the counter
+    Missing(u64),
+    /// Samples received twice
+    Repeated(u64),
+    /// A difference the counter would have seen: the pulse is not the one
+    /// expected (a glitch, a pulse late on the gateway), the dating
+    /// restarts from it without moving the samples
+    Mismatch,
+}
+
+fn check_pulse(missing: i64) -> PulseCheck {
+    if missing.abs() <= LOSS_THRESHOLD {
+        return PulseCheck::Ok;
+    }
+    if missing < 0 {
+        return PulseCheck::Repeated(missing.unsigned_abs());
+    }
+    let rest = missing % COUNTER_WRAP;
+    if rest.min(COUNTER_WRAP - rest) > LOSS_THRESHOLD {
+        return PulseCheck::Mismatch;
+    }
+    PulseCheck::Missing(missing as u64)
+}
+
+/// Rising edges of D7 taken as pulses: the first one, then those at
+/// least PULSE_HOLDOFF_SAMPLES after the last one taken
+#[derive(Default)]
+struct RiseFilter {
+    last: Option<u64>,
+    ignored: u64,
+}
+
+impl RiseFilter {
+    fn accept(&mut self, index: u64) -> bool {
+        if self
+            .last
+            .is_some_and(|last| index.saturating_sub(last) < PULSE_HOLDOFF_SAMPLES)
+        {
+            self.ignored += 1;
+            return false;
+        }
+        self.last = Some(index);
+        true
+    }
+}
 const LOSS_REPORT_PERIOD: Duration = Duration::from_secs(10);
 /// Measuring, the PPK2 sends all the time: no data this long means the
 /// device is gone (a USB disconnect only shows as empty reads)
@@ -207,6 +265,9 @@ struct Measuring {
     /// Samples missing and repeated seen at the pulses, not reported yet
     unreported_missing: u64,
     unreported_repeated: u64,
+    /// Pulses that disagreed with the count, not reported yet
+    unreported_mismatches: u64,
+    rises: RiseFilter,
 }
 
 fn sec_usec(time: f64) -> (u32, u32) {
@@ -266,7 +327,7 @@ impl Measuring {
 
         if let Some(prev) = self.prev_logic {
             let changed = prev ^ sample.logic;
-            if changed & D7 != 0 && sample.logic & D7 != 0 {
+            if changed & D7 != 0 && sample.logic & D7 != 0 && self.rises.accept(index) {
                 self.d7_rise(index);
             }
             let events = changed & self.gpio_mask;
@@ -315,15 +376,25 @@ impl Measuring {
 
     /// Losses of the USB stream seen since the last report
     fn report_losses(&mut self) {
-        if self.unreported_missing == 0 && self.unreported_repeated == 0 {
-            return;
+        if self.unreported_missing != 0 || self.unreported_repeated != 0 {
+            error(&format!(
+                "USB stream: {} samples missing, {} samples repeated (seen on the D7 pulses)",
+                self.unreported_missing, self.unreported_repeated
+            ));
+            self.unreported_missing = 0;
+            self.unreported_repeated = 0;
         }
-        error(&format!(
-            "USB stream: {} samples missing, {} samples repeated (seen on the D7 pulses)",
-            self.unreported_missing, self.unreported_repeated
-        ));
-        self.unreported_missing = 0;
-        self.unreported_repeated = 0;
+        if self.unreported_mismatches != 0 || self.rises.ignored != 0 {
+            // dating only, no sample lost; the gateway knows the error
+            // lines only (any other line is a command answer for it)
+            error(&format!(
+                "D7 pulse line: {} extra rising edges ignored, {} pulses not \
+                 matching the sample count (no sample lost)",
+                self.rises.ignored, self.unreported_mismatches
+            ));
+            self.rises.ignored = 0;
+            self.unreported_mismatches = 0;
+        }
     }
 
     /// Date sample `index` with the pulse closest to its time estimated
@@ -348,20 +419,28 @@ impl Measuring {
         // the count between pulses gives them. Missing samples move the
         // next ones forward; repeated ones can't be told from the others,
         // the dating restarts from this pulse.
-        match self.clock.missing_at_pulse(index, time) {
-            Some(missing) if missing > LOSS_THRESHOLD => {
-                let missing = missing as u64;
+        let Some(missing) = self.clock.missing_at_pulse(index, time) else {
+            self.clock.add_pulse(index, time);
+            return;
+        };
+        match check_pulse(missing) {
+            PulseCheck::Ok => self.clock.add_pulse(index, time),
+            PulseCheck::Missing(missing) => {
                 self.lost += missing;
                 self.unreported_missing += missing;
                 self.index += missing;
                 self.clock.add_pulse(index + missing, time);
             }
-            Some(missing) if missing < -LOSS_THRESHOLD => {
-                self.unreported_repeated += missing.unsigned_abs();
+            PulseCheck::Repeated(repeated) => {
+                self.unreported_repeated += repeated;
                 self.clock.reset_pulses();
                 self.clock.add_pulse(index, time);
             }
-            _ => self.clock.add_pulse(index, time),
+            PulseCheck::Mismatch => {
+                self.unreported_mismatches += 1;
+                self.clock.reset_pulses();
+                self.clock.add_pulse(index, time);
+            }
         }
     }
 }
@@ -415,6 +494,8 @@ pub fn run(args: Args) -> Result<(), String> {
         lost: 0,
         unreported_missing: 0,
         unreported_repeated: 0,
+        unreported_mismatches: 0,
+        rises: RiseFilter::default(),
     };
     m.ppk.start_measuring().map_err(|e| e.to_string())?;
     crate::print_msg("cn_serial_ready\n");
@@ -547,6 +628,31 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn pulse_checks() {
+        assert_eq!(check_pulse(0), PulseCheck::Ok);
+        assert_eq!(check_pulse(-10), PulseCheck::Ok);
+        assert_eq!(check_pulse(64 * 3 + 2), PulseCheck::Missing(194));
+        assert_eq!(check_pulse(64 * 3 - 4), PulseCheck::Missing(188));
+        assert_eq!(check_pulse(-200), PulseCheck::Repeated(200));
+        // the 100 ms of a pulse seen at its falling edge (custom-2,
+        // 2026-12-19): no multiple of 64, not a loss the counter missed
+        assert_eq!(check_pulse(10_000), PulseCheck::Mismatch);
+        assert_eq!(check_pulse(64 * 3 + 32), PulseCheck::Mismatch);
+    }
+
+    #[test]
+    fn rise_filter() {
+        let mut f = RiseFilter::default();
+        assert!(f.accept(1_000));
+        // the falling edge glitch, 100 ms after the rise
+        assert!(!f.accept(11_000));
+        assert!(f.accept(101_000));
+        assert!(!f.accept(101_001));
+        assert!(f.accept(201_000));
+        assert_eq!(f.ignored, 2);
     }
 
     #[test]
