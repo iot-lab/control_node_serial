@@ -37,6 +37,9 @@ const LOSS_THRESHOLD: i64 = 10;
 /// to the last pulse rise is noise on the line (seen at the falling edge
 /// on custom-2), not a pulse, in samples (0.5 s)
 const PULSE_HOLDOFF_SAMPLES: u64 = 50_000;
+/// The pulses are 100 ms high: D7 high for less than this is noise, not
+/// a pulse (seen on custom-2 at about 5 rises a second), in samples (20 ms)
+const PULSE_MIN_HIGH_SAMPLES: u64 = 2_000;
 /// The PPK2 counter wraps at 64: it misses losses of whole multiples of
 /// 64 samples only, the others are counted already
 const COUNTER_WRAP: i64 = 64;
@@ -70,15 +73,35 @@ fn check_pulse(missing: i64) -> PulseCheck {
     PulseCheck::Missing(missing as u64)
 }
 
-/// Rising edges of D7 taken as pulses: the first one, then those at
+/// Rising edges of D7 taken as pulses: those followed by
+/// PULSE_MIN_HIGH_SAMPLES high at least, the first one, then those at
 /// least PULSE_HOLDOFF_SAMPLES after the last one taken
 #[derive(Default)]
 struct RiseFilter {
     last: Option<u64>,
+    /// Last rise, while D7 is high
+    high_since: Option<u64>,
     ignored: u64,
 }
 
 impl RiseFilter {
+    /// D7 changed to `high` at sample `index`: the rise of a pulse once
+    /// D7 has been high long enough (dated by its rising edge)
+    fn edge(&mut self, index: u64, high: bool) -> Option<u64> {
+        if high {
+            if self.high_since.replace(index).is_some() {
+                self.ignored += 1;
+            }
+            return None;
+        }
+        let start = self.high_since.take()?;
+        if index - start < PULSE_MIN_HIGH_SAMPLES {
+            self.ignored += 1;
+            return None;
+        }
+        self.accept(start).then_some(start)
+    }
+
     fn accept(&mut self, index: u64) -> bool {
         if self
             .last
@@ -327,8 +350,10 @@ impl Measuring {
 
         if let Some(prev) = self.prev_logic {
             let changed = prev ^ sample.logic;
-            if changed & D7 != 0 && sample.logic & D7 != 0 && self.rises.accept(index) {
-                self.d7_rise(index);
+            if changed & D7 != 0
+                && let Some(rise) = self.rises.edge(index, sample.logic & D7 != 0)
+            {
+                self.d7_rise(rise);
             }
             let events = changed & self.gpio_mask;
             if events != 0 {
@@ -652,6 +677,22 @@ mod tests {
         assert!(f.accept(101_000));
         assert!(!f.accept(101_001));
         assert!(f.accept(201_000));
+        assert_eq!(f.ignored, 2);
+    }
+
+    #[test]
+    fn short_highs_ignored() {
+        let mut f = RiseFilter::default();
+        // a glitch of 3 samples, then the pulse: 100 ms high
+        assert_eq!(f.edge(500, true), None);
+        assert_eq!(f.edge(503, false), None);
+        assert_eq!(f.edge(1_000, true), None);
+        assert_eq!(f.edge(11_000, false), Some(1_000));
+        // ringing at the falling edge, then the next pulse
+        assert_eq!(f.edge(11_004, true), None);
+        assert_eq!(f.edge(11_006, false), None);
+        assert_eq!(f.edge(101_000, true), None);
+        assert_eq!(f.edge(111_000, false), Some(101_000));
         assert_eq!(f.ignored, 2);
     }
 
