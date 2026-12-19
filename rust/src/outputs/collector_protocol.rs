@@ -17,6 +17,11 @@
 //! | 4 event | sec u32, usec u32, value u32, name: len u8 + bytes |
 //! | 5 loss | samples u64 |
 //! | 6 end | (none): the collector flushes, closes the files, answers one byte 6 |
+//! | 7 sniffer | sec u32, usec u32, channel u8, rssi i8, lqi u8, crc ok u8 (0, 1), length u8 |
+//!
+//! The sniffer records carry what the sniffer JSON lines file holds, one
+//! a packet; the packets themselves stay on the sniffer server of the
+//! gateway.
 //!
 //! A measure of a block is dated base + dt: blocks of 100 ms of measures
 //! cost 4 bytes of time and 4 bytes a value a measure.
@@ -36,6 +41,7 @@ pub const RADIO: u8 = 3;
 pub const EVENT: u8 = 4;
 pub const LOSS: u8 = 5;
 pub const END: u8 = 6;
+pub const SNIFFER: u8 = 7;
 
 pub const POWER: u8 = 1;
 pub const VOLTAGE: u8 = 2;
@@ -72,6 +78,15 @@ pub enum Record {
     },
     Loss(u64),
     End,
+    Sniffer {
+        sec: u32,
+        usec: u32,
+        channel: u8,
+        rssi: i8,
+        lqi: u8,
+        crc_ok: bool,
+        length: u8,
+    },
 }
 
 pub fn field_count(fields: u8) -> usize {
@@ -146,6 +161,20 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             LOSS
         }
         Record::End => END,
+        Record::Sniffer {
+            sec,
+            usec,
+            channel,
+            rssi,
+            lqi,
+            crc_ok,
+            length,
+        } => {
+            out.extend_from_slice(&sec.to_le_bytes());
+            out.extend_from_slice(&usec.to_le_bytes());
+            out.extend_from_slice(&[*channel, *rssi as u8, *lqi, u8::from(*crc_ok), *length]);
+            SNIFFER
+        }
     };
     let len = (out.len() - start - 5) as u32;
     out[start] = kind;
@@ -249,6 +278,19 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
         },
         LOSS => Record::Loss(p.u64()?),
         END => Record::End,
+        SNIFFER => Record::Sniffer {
+            sec: p.u32()?,
+            usec: p.u32()?,
+            channel: p.u8()?,
+            rssi: p.u8()? as i8,
+            lqi: p.u8()?,
+            crc_ok: match p.u8()? {
+                0 => false,
+                1 => true,
+                v => return Err(invalid(format!("sniffer crc {v}"))),
+            },
+            length: p.u8()?,
+        },
         _ => return Err(invalid(format!("unknown record type {kind}"))),
     };
     p.end()?;
@@ -318,8 +360,37 @@ mod tests {
                 name: "gpio3".into(),
             },
             Record::Loss(1 << 40),
+            Record::Sniffer {
+                sec: 9,
+                usec: 10,
+                channel: 26,
+                rssi: -37,
+                lqi: 255,
+                crc_ok: true,
+                length: 127,
+            },
             Record::End,
         ]
+    }
+
+    #[test]
+    fn sniffer_crc_flag_checked() {
+        let mut out = Vec::new();
+        encode(
+            &Record::Sniffer {
+                sec: 0,
+                usec: 0,
+                channel: 11,
+                rssi: 0,
+                lqi: 0,
+                crc_ok: false,
+                length: 5,
+            },
+            &mut out,
+        );
+        assert_eq!(out.len(), 5 + 13);
+        out[5 + 11] = 2;
+        assert!(decode(SNIFFER, &out[5..]).is_err());
     }
 
     #[test]

@@ -163,6 +163,9 @@ impl Outputs {
         if let Some(json) = &mut self.json {
             json.sniffer(sec, usec, channel, rssi, lqi, crc_ok, length);
         }
+        if let Some(col) = &mut self.collector {
+            col.sniffer(sec, usec, channel, rssi, lqi, crc_ok, length);
+        }
     }
 
     pub fn event(&mut self, sec: u32, usec: u32, value: u32, name: &str) {

@@ -229,6 +229,28 @@ impl CollectorOutput {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn sniffer(
+        &mut self,
+        sec: u32,
+        usec: u32,
+        channel: u32,
+        rssi: i32,
+        lqi: u32,
+        crc_ok: bool,
+        length: u32,
+    ) {
+        self.queue(Record::Sniffer {
+            sec,
+            usec,
+            channel: channel as u8,
+            rssi: rssi as i8,
+            lqi: lqi as u8,
+            crc_ok,
+            length: length as u8,
+        });
+    }
+
     pub fn event(&mut self, sec: u32, usec: u32, value: u32, name: &str) {
         self.queue(Record::Event {
             sec,
@@ -287,6 +309,7 @@ mod tests {
         out.consumption(10, 999_000, f64::NAN, f64::NAN, 0.5);
         out.consumption(11, 500, f64::NAN, f64::NAN, 0.25);
         out.event(11, 600, 1, "gpio0");
+        out.sniffer(11, 650, 26, -37, 255, true, 24);
         // other fields: a new block
         out.consumption(11, 700, 1.0, 3.0, 0.25);
         out.stop();
@@ -311,6 +334,18 @@ mod tests {
         );
         assert_eq!(
             records[2],
+            Record::Sniffer {
+                sec: 11,
+                usec: 650,
+                channel: 26,
+                rssi: -37,
+                lqi: 255,
+                crc_ok: true,
+                length: 24
+            }
+        );
+        assert_eq!(
+            records[3],
             Record::Consumption(ConsumptionBlock {
                 sec: 10,
                 usec: 999_000,
@@ -319,7 +354,7 @@ mod tests {
             })
         );
         assert_eq!(
-            records[3],
+            records[4],
             Record::Consumption(ConsumptionBlock {
                 sec: 11,
                 usec: 700,
@@ -327,7 +362,7 @@ mod tests {
                 measures: vec![(0, vec![1.0, 3.0, 0.25])],
             })
         );
-        assert_eq!(records[4], Record::End);
+        assert_eq!(records[5], Record::End);
     }
 
     #[test]
