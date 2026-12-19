@@ -587,7 +587,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let collector = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let (mut s, _) = accept(&listener);
             let mut buf = Vec::new();
             let mut records = Vec::new();
             while let Some(r) = protocol::read_record(&mut s, &mut buf).unwrap() {
@@ -675,6 +675,29 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
     }
 
+    /// Test collectors fail instead of hanging when the output does not
+    /// connect or send as expected
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn accept(listener: &TcpListener) -> (TcpStream, std::net::SocketAddr) {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            match listener.accept() {
+                Ok((s, a)) => {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+                    return (s, a);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no connection");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+    }
+
     /// Records of one connection, until the end (answered) or the end of
     /// the stream
     fn read_session(s: &mut TcpStream) -> Vec<Record> {
@@ -728,7 +751,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let peer = thread::spawn(move || {
-            let (s, _) = listener.accept().unwrap();
+            let (s, _) = accept(&listener);
             thread::sleep(Duration::from_secs(8));
             drop(s);
         });
@@ -752,7 +775,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let collector = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let (mut s, _) = accept(&listener);
             read_session(&mut s)
         });
         let mut out = CollectorOutput::start(&addr, "n", 0, "");
@@ -793,13 +816,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let collector = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let (mut s, _) = accept(&listener);
             let mut buf = Vec::new();
             let hello = protocol::read_record(&mut s, &mut buf).unwrap();
             assert!(matches!(hello, Some(Record::Hello { .. })));
             thread::sleep(Duration::from_millis(400));
             drop(s);
-            let (mut s, _) = listener.accept().unwrap();
+            let (mut s, _) = accept(&listener);
             read_session(&mut s)
         });
         let mut out = CollectorOutput::start(&addr, "n", 0, "");
