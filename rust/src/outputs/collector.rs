@@ -77,10 +77,7 @@ fn sender(addr: String, hello: Record, rx: Receiver<Msg>, stopping: Arc<AtomicBo
             }
             last_attempt = Some(Instant::now());
             match connect(&addr, &hello) {
-                Ok(c) => {
-                    conn = Some(c);
-                    reported = false;
-                }
+                Ok(c) => conn = Some(c),
                 Err(e) if !reported => {
                     print_error(&format!("collector {addr}: {e}\n"));
                     reported = true;
@@ -100,13 +97,25 @@ fn sender(addr: String, hello: Record, rx: Receiver<Msg>, stopping: Arc<AtomicBo
         let end = record == Record::End;
         let sent = protocol::write_record(w, &record).and_then(|()| w.flush());
         if let Err(e) = sent {
-            print_error(&format!("collector {addr}: {e}\n"));
+            // a collector that refuses the session accepts the connection
+            // then closes it: one message until a record goes through
+            if !reported {
+                print_error(&format!("collector {addr}: {e}\n"));
+                reported = true;
+            }
             conn = None;
-            // sent again on the next connection: the collector sees a new
-            // session, the record may be in both files
+            if stopping.load(Ordering::Relaxed) {
+                print_error(&format!(
+                    "collector {addr}: not reached at the end, measures lost\n"
+                ));
+                return;
+            }
+            // sent again on the next connection: its lines may be written
+            // twice
             pending = Some(record);
             continue;
         }
+        reported = false;
         if end {
             let sock = conn.take().unwrap().into_inner().ok();
             if let Some(mut sock) = sock {
@@ -122,12 +131,15 @@ fn sender(addr: String, hello: Record, rx: Receiver<Msg>, stopping: Arc<AtomicBo
 }
 
 impl CollectorOutput {
-    pub fn start(addr: &str, node: &str, stream_period_ms: u32) -> CollectorOutput {
+    /// `token`: the token of the session the site manager opened at the
+    /// collector for the experiment of the node
+    pub fn start(addr: &str, node: &str, stream_period_ms: u32, token: &str) -> CollectorOutput {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let hello = Record::Hello {
             version: protocol::VERSION,
             stream_period_ms,
             node: node.to_string(),
+            token: token.to_string(),
         };
         let addr = addr.to_string();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -271,7 +283,7 @@ mod tests {
             }
             records
         });
-        let mut out = CollectorOutput::start(&addr, "custom-2", 100);
+        let mut out = CollectorOutput::start(&addr, "custom-2", 100, "0123456789abcdef");
         out.consumption(10, 999_000, f64::NAN, f64::NAN, 0.5);
         out.consumption(11, 500, f64::NAN, f64::NAN, 0.25);
         out.event(11, 600, 1, "gpio0");
@@ -284,7 +296,8 @@ mod tests {
             Record::Hello {
                 version: protocol::VERSION,
                 stream_period_ms: 100,
-                node: "custom-2".into()
+                node: "custom-2".into(),
+                token: "0123456789abcdef".into()
             }
         );
         assert_eq!(
@@ -323,12 +336,38 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
-        let mut out = CollectorOutput::start(&addr, "n", 0);
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
         for i in 0..10 {
             out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
         }
         let t = Instant::now();
         out.stop();
         assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn collector_refusing_the_session() {
+        // accepts the connections, reads the hello, closes: the output
+        // must still stop, with one error message
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                let mut s = s;
+                let mut buf = Vec::new();
+                let _ = protocol::read_record(&mut s, &mut buf);
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "wrong");
+        for i in 0..5 {
+            out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
+            thread::sleep(Duration::from_millis(30));
+        }
+        out.tick();
+        thread::sleep(Duration::from_millis(300));
+        let t = Instant::now();
+        out.stop();
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     }
 }

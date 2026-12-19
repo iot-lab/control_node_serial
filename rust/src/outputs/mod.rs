@@ -23,6 +23,8 @@ pub fn strerror(e: &std::io::Error) -> String {
     }
 }
 
+pub const COLLECTOR_TOKEN_ENV: &str = "IOTLAB_COLLECTOR_TOKEN";
+
 #[derive(Default)]
 pub struct Outputs {
     pub oml: Option<oml::OmlOutputs>,
@@ -67,12 +69,16 @@ impl Outputs {
         })
     }
 
-    /// Measures also sent to the measures-collector at `addr`
+    /// Measures also sent to the measures-collector at `addr`, with the
+    /// session token of the environment variable COLLECTOR_TOKEN_ENV (not
+    /// an option: the command lines of the processes are public)
     pub fn add_collector(&mut self, addr: &str, node: &str, stream_period_ms: u32) {
+        let token = std::env::var(COLLECTOR_TOKEN_ENV).unwrap_or_default();
         self.collector = Some(collector::CollectorOutput::start(
             addr,
             node,
             stream_period_ms,
+            &token,
         ));
     }
 

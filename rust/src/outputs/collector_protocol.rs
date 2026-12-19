@@ -1,14 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Inria
 // SPDX-License-Identifier: CECILL-2.1
 
-//! Copy of src/protocol.rs of iot-lab-measures-collector (to become a
-//! shared crate). Binary records sent by a gateway to the collector, one TCP connection a
+//! Copy of protocol/src/lib.rs (crate iotlab-measures-protocol) of
+//! iot-lab-measures-collector, replaced by a dependency once that
+//! repository is published.
+//!
+//! Binary records sent by a gateway to the collector, one TCP connection a
 //! node and experiment. A record is a type byte, a payload length (u32,
 //! little endian) and the payload; integers and floats are little endian.
 //!
 //! | Type | Payload |
 //! |------|---------|
-//! | 1 hello | version u8, stream period ms u32, node: len u8 + bytes |
+//! | 1 hello | version u8, stream period ms u32, node: len u8 + bytes, token: len u8 + bytes |
 //! | 2 consumption | base sec u32, base usec u32, fields u8 (1 power, 2 voltage, 4 current), count u16, count x (dt us u32, one f32 a field) |
 //! | 3 radio | base sec u32, base usec u32, count u16, count x (dt us u32, channel u8, rssi i8) |
 //! | 4 event | sec u32, usec u32, value u32, name: len u8 + bytes |
@@ -17,6 +20,9 @@
 //!
 //! A measure of a block is dated base + dt: blocks of 100 ms of measures
 //! cost 4 bytes of time and 4 bytes a value a measure.
+//!
+//! The token of the hello is the one the site manager gave the gateway
+//! and the collector for the experiment of the node (empty on a bench).
 
 use std::io::{self, Read, Write};
 
@@ -50,6 +56,7 @@ pub enum Record {
         version: u8,
         stream_period_ms: u32,
         node: String,
+        token: String,
     },
     Consumption(ConsumptionBlock),
     Radio {
@@ -86,10 +93,12 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             version,
             stream_period_ms,
             node,
+            token,
         } => {
             out.push(*version);
             out.extend_from_slice(&stream_period_ms.to_le_bytes());
             put_str(out, node);
+            put_str(out, token);
             HELLO
         }
         Record::Consumption(b) => {
@@ -197,6 +206,7 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
             version: p.u8()?,
             stream_period_ms: p.u32()?,
             node: p.string()?,
+            token: p.string()?,
         },
         CONSUMPTION => {
             let (sec, usec, fields) = (p.u32()?, p.u32()?, p.u8()?);
@@ -288,6 +298,7 @@ mod tests {
                 version: VERSION,
                 stream_period_ms: 100,
                 node: "m3-1".into(),
+                token: "k3Y".into(),
             },
             Record::Consumption(ConsumptionBlock {
                 sec: 1797633824,

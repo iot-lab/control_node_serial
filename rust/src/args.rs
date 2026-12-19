@@ -35,6 +35,7 @@ pub fn usage(program: &str) {
     print_error("  p: Streamed consumption downsampling period (ms).\n");
     print_error("  m: Measures collector address.\n");
     print_error("  n: Node name sent to the collector. Default the host name.\n");
+    print_error("     Session token in the environment variable IOTLAB_COLLECTOR_TOKEN.\n");
 }
 
 /// strtol base 10 of the whole string, as checked by the C code
