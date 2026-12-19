@@ -226,6 +226,20 @@ impl Measuring {
         Ok(())
     }
 
+    /// Apply the commands received, answer each one
+    fn apply_commands(&mut self, commands: &Receiver<(String, Result<Command, String>)>) {
+        while let Ok((name, cmd)) = commands.try_recv() {
+            match cmd.map(|cmd| self.apply(cmd)) {
+                Ok(Ok(())) => answer(&name, true),
+                Ok(Err(e)) => {
+                    error(&format!("{name}: {e}"));
+                    answer(&name, false);
+                }
+                Err(_) => answer(&name, false),
+            }
+        }
+    }
+
     fn time(&self, index: u64) -> f64 {
         self.clock.time(index).unwrap_or_else(now_s)
     }
@@ -398,16 +412,7 @@ pub fn run(args: Args) -> Result<(), String> {
     let mut last_loss_report = Instant::now();
     let mut result = Ok(());
     while !STOP.load(Ordering::Relaxed) {
-        while let Ok((name, cmd)) = commands.try_recv() {
-            match cmd.map(|cmd| m.apply(cmd)) {
-                Ok(Ok(())) => answer(&name, true),
-                Ok(Err(e)) => {
-                    error(&format!("{name}: {e}"));
-                    answer(&name, false);
-                }
-                Err(_) => answer(&name, false),
-            }
-        }
+        m.apply_commands(&commands);
         let n = match m.ppk.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
@@ -439,6 +444,8 @@ pub fn run(args: Args) -> Result<(), String> {
             last_loss_report = Instant::now();
         }
     }
+    // the commands sent just before the end of stdin
+    m.apply_commands(&commands);
     m.report_losses();
     m.outputs.stop();
     let _ = m.ppk.stop_and_drain();
