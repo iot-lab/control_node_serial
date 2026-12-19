@@ -300,7 +300,9 @@ impl Measuring {
         let voltage = f64::from(self.mv) / 1000.0;
         // values not measured are NaN, left out of the outputs as on the
         // IoT-LAB control node
-        let pick = |on: bool, v: f64| if on { v } else { f64::NAN };
+        // and rounded to f32 as the M3 control node values, so that the
+        // files are the same written here or by the measures collector
+        let pick = |on: bool, v: f64| if on { f64::from(v as f32) } else { f64::NAN };
         let (sec, usec) = sec_usec(self.time(first));
         self.outputs.consumption(
             sec,
