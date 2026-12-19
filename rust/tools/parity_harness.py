@@ -1,6 +1,7 @@
 """Feed captured control node bytes to a control_node_serial_interface
 through a pty, with every JSONL stream and the streaming socket.
-Usage: harness.py binary tty_bytes out_dir [period_ms]"""
+Usage: harness.py binary tty_bytes out_dir [period_ms]
+EXTRA_ARGS: more options of the binary"""
 import os, pty, socket, subprocess, sys, threading, time
 
 binary, tty_bytes, out, period = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4:] or [None])[0]
@@ -29,6 +30,7 @@ if os.environ.get("OML"):
         f"<collect url='file:{out}/{s}.oml' encoding='text'><stream name='{s}' mp='{s}' samples='1' /></collect>"
         for s in ("consumption", "radio", "event", "sniffer")) + "</omlc>")
     args += ["-c", xml]
+args += os.environ.get("EXTRA_ARGS", "").split()  # e.g. "-m host:port -n node"
 p = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=open(f"{out}/stderr", "wb"))
 time.sleep(1.5)  # connected to the socket (reconnect period 1 s)
 data = open(tty_bytes, "rb").read()

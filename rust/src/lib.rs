@@ -31,3 +31,15 @@ pub fn print_msg(msg: &str) {
 pub fn print_error(msg: &str) {
     print_msg(&format!("cn_serial_error: {msg}"));
 }
+
+/// Host name, "unknown" if it can't be read
+pub fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buffer and its length
+    let ret = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if ret != 0 {
+        return "unknown".into();
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}

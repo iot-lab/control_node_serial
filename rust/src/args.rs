@@ -17,11 +17,13 @@ pub struct Args {
     pub json_paths: [Option<String>; 4],
     pub socket_addr: Option<String>,
     pub stream_period_ms: u32,
+    pub collector: Option<String>,
+    pub node: Option<String>,
 }
 
 pub fn usage(program: &str) {
     print_error(&format!(
-        "Usage: {program} [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]]\n"
+        "Usage: {program} [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]] [-m host:port [-n node]]\n"
     ));
     print_error("  d: debug mode, print measures\n");
     print_error(&format!("  t: Set tty path. Default {TTY_PATH}\n"));
@@ -31,6 +33,8 @@ pub fn usage(program: &str) {
     );
     print_error("  s: Streaming socket address, JSON lines.\n");
     print_error("  p: Streamed consumption downsampling period (ms).\n");
+    print_error("  m: Measures collector address.\n");
+    print_error("  n: Node name sent to the collector. Default the host name.\n");
 }
 
 /// strtol base 10 of the whole string, as checked by the C code
@@ -74,7 +78,7 @@ pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
                 a.print_measures = true;
                 continue;
             }
-            if !"tcjsp".contains(opt) {
+            if !"tcjspmn".contains(opt) {
                 if opt.is_ascii_graphic() || opt == ' ' {
                     return fail(format!("Unknown option `-{opt}`.\n"));
                 }
@@ -93,6 +97,8 @@ pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
                 't' => a.tty_path = value,
                 'c' => a.oml_config = Some(value),
                 's' => a.socket_addr = Some(value),
+                'm' => a.collector = Some(value),
+                'n' => a.node = Some(value),
                 'j' => match value.split_once('=') {
                     Some((name, path)) if !path.is_empty() => match stream_from_name(name) {
                         Some(s) => a.json_paths[s] = Some(path.to_string()),
@@ -152,6 +158,9 @@ mod tests {
         assert_eq!(a.stream_period_ms, 100);
         assert_eq!(p(&["-dt", "/dev/y"]).unwrap().tty_path, "/dev/y");
         assert_eq!(p(&[]).unwrap().tty_path, TTY_PATH);
+        let a = p(&["-m", "site:30100", "-nm3-1"]).unwrap();
+        assert_eq!(a.collector.as_deref(), Some("site:30100"));
+        assert_eq!(a.node.as_deref(), Some("m3-1"));
     }
 
     #[test]
@@ -159,6 +168,7 @@ mod tests {
         for bad in [
             &["-x"][..],
             &["-t"],
+            &["-m"],
             &["-j", "other=x"],
             &["-j", "radio="],
             &["-j", "radio"],

@@ -364,17 +364,6 @@ impl Measuring {
     }
 }
 
-fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: buffer and its length
-    let ret = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if ret != 0 {
-        return "unknown".into();
-    }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..n]).into_owned()
-}
-
 fn answer(name: &str, ok: bool) {
     crate::print_msg(&format!("{name} {}\n", if ok { "ACK" } else { "NACK" }));
 }
@@ -398,7 +387,7 @@ pub fn run(args: Args) -> Result<(), String> {
     .map_err(|()| "Could not start the measures outputs".to_string())?;
     let mut outputs = outputs;
     if let Some(addr) = &args.collector {
-        let node = args.node.clone().unwrap_or_else(hostname);
+        let node = args.node.clone().unwrap_or_else(crate::hostname);
         outputs.add_collector(addr, &node, args.stream_period_ms);
     }
     let pulses = args.pulse_line.map(|line| {

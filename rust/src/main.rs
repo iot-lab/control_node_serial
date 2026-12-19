@@ -132,13 +132,31 @@ fn main() -> ExitCode {
         a.socket_addr.as_deref(),
         a.stream_period_ms,
     ) {
-        Ok(o) => Arc::new(Mutex::new(o)),
+        Ok(mut o) => {
+            if let Some(addr) = &a.collector {
+                let node = a.node.clone().unwrap_or_else(control_node_serial::hostname);
+                o.add_collector(addr, &node, a.stream_period_ms);
+            }
+            Arc::new(Mutex::new(o))
+        }
         Err(()) => {
             print_error("Could not start the measures outputs\n");
             return ExitCode::from(255);
         }
     };
     let _ = OUTPUTS.set(outputs.clone());
+    if a.collector.is_some() {
+        // the last block goes out even when the measures stop
+        let o = outputs.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                if let Ok(mut o) = o.lock() {
+                    o.tick();
+                }
+            }
+        });
+    }
     wait_exit_signals(signals);
 
     let set_time: SetTimeRef = Arc::new(Mutex::new(None));
