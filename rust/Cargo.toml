@@ -3,14 +3,19 @@ name = "control_node_serial"
 version = "2.0.0-dev"
 edition = "2024"
 license = "CECILL-2.1"
-description = "IoT-LAB gateway side of the control node: commands, measures (OML, JSON lines, streaming), radio sniffer"
+description = "IoT-LAB gateway side of the control node: commands, measures (OML, JSON lines, streaming), radio sniffer; IoT-LAB control node and PPK2 backends"
 publish = false
 
 [[bin]]
 name = "control_node_serial_interface"
 path = "src/main.rs"
 
+[[bin]]
+name = "ppk2_control_node_serial"
+path = "src/bin/ppk2_control_node_serial.rs"
+
 [dependencies]
+gpiocdev = "0.8"
 libc = "0.2"
 
 [profile.release]

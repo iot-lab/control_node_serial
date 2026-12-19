@@ -29,7 +29,7 @@ pub struct Outputs {
 }
 
 fn print_measure(msg: &str) {
-    eprint!("measures_debug: {msg}");
+    crate::print_msg(&format!("measures_debug: {msg}"));
 }
 
 impl Outputs {

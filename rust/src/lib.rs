@@ -14,17 +14,20 @@ pub mod frame;
 pub mod measures;
 pub mod numfmt;
 pub mod outputs;
+pub mod ppk2;
 pub mod scanf;
 pub mod serial;
 pub mod sniffer;
 pub mod time;
 
-/// Messages for the gateway, on stderr
+/// Messages for the gateway, on stderr, in one write: lines of several
+/// threads don't mix (eprint! may write a message in pieces)
 pub fn print_msg(msg: &str) {
-    eprint!("{msg}");
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(msg.as_bytes());
 }
 
 /// Error messages for the gateway, on stderr
 pub fn print_error(msg: &str) {
-    eprint!("cn_serial_error: {msg}");
+    print_msg(&format!("cn_serial_error: {msg}"));
 }

@@ -1,14 +1,25 @@
 control_node_serial in Rust
 ===========================
 
-Port of the C `control_node_serial_interface` (`../src`): same command
-line, stdin commands, stderr messages, OML files (text encoding of liboml2,
-without the library), JSON lines files, streaming socket and sniffer server
-on port 30000. The C code stays the reference until the parity checks are
-done on the M3 and A8 nodes.
+The gateway side of the control node, two backends with the same gateway
+protocol (stdin commands, answers and messages on stderr) and the same
+outputs (OML files, JSON lines files, streaming socket):
+
+- `control_node_serial_interface`: the IoT-LAB control node (M3 and A8
+  nodes) on its serial port, with the sniffer server on port 30000. Port
+  of the C tool of `../src`: same command line, commands and messages; OML
+  written in the text encoding of liboml2, without the library.
+- `ppk2_control_node_serial`: a Nordic Power Profiler Kit II as control
+  node. Consumption averaged on the gateway from the 100 kS/s samples,
+  events of the logic inputs D0 to D6, samples dated by a pulse of the
+  gateway on D7 (`--pulse-line`), losses of the USB stream reported.
 
     cargo build --release
     cargo test
+
+Static binaries for the gateways (`.cargo/config.toml`, rust-lld):
+
+    cargo build --release --target armv7-unknown-linux-musleabihf
 
 Differences with the C code:
 
@@ -21,3 +32,11 @@ Parity check with a capture of the bytes read from the control node
 (strace of the C tool on a gateway):
 
     cargo run --release --example replay -- <tty bytes> -c <oml.xml> [-j stream=path]...
+
+PPK2 bench (sample rate, losses, dating), on a gateway with a PPK2:
+
+    ppk2_bench info <tty>
+    ppk2_bench power <tty> on|off [--mv N]
+    ppk2_bench stream <tty> [--mv N] [--secs S] [--pulse-line L] [--chip PATH]
+
+built with `cargo build --release --example ppk2_bench`.

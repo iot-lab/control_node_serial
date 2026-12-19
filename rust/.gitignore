@@ -1,1 +1,3 @@
 /target
+# the root .gitignore ignores bin/ (C build output), not the Rust binaries
+!/src/bin/

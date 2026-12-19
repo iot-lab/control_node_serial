@@ -1,0 +1,318 @@
+// SPDX-FileCopyrightText: 2026 Inria
+// SPDX-License-Identifier: CECILL-2.1
+
+//! Nordic Power Profiler Kit II (PPK2) over its USB serial port.
+//!
+//! Command bytes, one 32 bit word per sample, calibration from the
+//! metadata text of the device.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub mod backend;
+pub mod clock;
+pub mod command;
+pub mod usbfs;
+
+/// Command bytes of the PPK2
+pub mod cmd {
+    pub const AVERAGE_START: u8 = 0x06;
+    pub const AVERAGE_STOP: u8 = 0x07;
+    pub const DEVICE_RUNNING_SET: u8 = 0x0c;
+    pub const REGULATOR_SET: u8 = 0x0d;
+    pub const SET_POWER_MODE: u8 = 0x11;
+    pub const GET_META_DATA: u8 = 0x19;
+}
+
+/// Power modes of SET_POWER_MODE
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Ampere = 1,
+    Source = 2,
+}
+
+/// Source voltage range of the PPK2, in mV
+pub const SOURCE_MV_MIN: u16 = 800;
+pub const SOURCE_MV_MAX: u16 = 5000;
+
+/// One sample word, decoded
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    /// ADC value, bits 0-13
+    pub adc: u16,
+    /// Measurement range, bits 14-16 (0 to 4)
+    pub range: u8,
+    /// Sample counter, bits 18-23
+    pub counter: u8,
+    /// Logic inputs D0 (bit 0) to D7 (bit 7), bits 24-31
+    pub logic: u8,
+}
+
+impl Sample {
+    pub fn decode(word: u32) -> Self {
+        Self {
+            adc: (word & 0x3fff) as u16,
+            range: ((word >> 14) & 0x7) as u8,
+            counter: ((word >> 18) & 0x3f) as u8,
+            logic: (word >> 24) as u8,
+        }
+    }
+}
+
+/// Number of ranges of the current measurement
+pub const RANGES: usize = 5;
+
+/// Calibration values of each range, from the metadata of the device
+#[derive(Clone, Debug, PartialEq)]
+pub struct Calibration {
+    pub r: [f64; RANGES],
+    pub gs: [f64; RANGES],
+    pub gi: [f64; RANGES],
+    pub o: [f64; RANGES],
+    pub s: [f64; RANGES],
+    pub i: [f64; RANGES],
+    pub ug: [f64; RANGES],
+}
+
+impl Calibration {
+    /// Parse the metadata text: one `key: value` per line, keys such as
+    /// `R0`, `GS2`, `UG4`, case ignored, ending with `END`
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut cal = Calibration {
+            r: [f64::NAN; RANGES],
+            gs: [f64::NAN; RANGES],
+            gi: [f64::NAN; RANGES],
+            o: [f64::NAN; RANGES],
+            s: [f64::NAN; RANGES],
+            i: [f64::NAN; RANGES],
+            ug: [1.0; RANGES],
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let Ok(value) = value.trim().parse::<f64>() else {
+                continue;
+            };
+            let split = key.find(|c: char| c.is_ascii_digit());
+            let Some(split) = split else { continue };
+            let (name, index) = key.split_at(split);
+            let Ok(index) = index.parse::<usize>() else {
+                continue;
+            };
+            if index >= RANGES {
+                continue;
+            }
+            let table = match name {
+                "r" => &mut cal.r,
+                "gs" => &mut cal.gs,
+                "gi" => &mut cal.gi,
+                "o" => &mut cal.o,
+                "s" => &mut cal.s,
+                "i" => &mut cal.i,
+                "ug" => &mut cal.ug,
+                _ => continue,
+            };
+            table[index] = value;
+        }
+        for (name, table) in [
+            ("r", &cal.r),
+            ("gs", &cal.gs),
+            ("gi", &cal.gi),
+            ("o", &cal.o),
+            ("s", &cal.s),
+            ("i", &cal.i),
+        ] {
+            if let Some(index) = table.iter().position(|v| v.is_nan()) {
+                return Err(format!("metadata: no value for {name}{index}"));
+            }
+        }
+        Ok(cal)
+    }
+
+    /// Current in amperes of a sample, the device powered at `vdd_mv`
+    pub fn current(&self, sample: &Sample, vdd_mv: u16) -> f64 {
+        let r = usize::from(sample.range).min(RANGES - 1);
+        let adc = f64::from(sample.adc) * 4.0;
+        let x = (adc - self.o[r]) * (1.8 / 163_840.0) / self.r[r];
+        self.ug[r]
+            * (x * (self.gs[r] * x + self.gi[r])
+                + self.s[r] * f64::from(vdd_mv) / 1000.0
+                + self.i[r])
+    }
+}
+
+enum Transport {
+    Serial(File),
+    Usb(usbfs::UsbBulk),
+}
+
+/// The PPK2 on its serial port, or on its USB data interface
+pub struct Ppk2 {
+    port: Transport,
+}
+
+impl Ppk2 {
+    /// Open the serial port in raw mode, reads returning after 100 ms
+    /// without data
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let port = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)?;
+        let fd = port.as_raw_fd();
+        // SAFETY: fd is an open descriptor owned by `port`, tio is plain data
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::cfmakeraw(&mut tio);
+            tio.c_cc[libc::VMIN] = 0;
+            tio.c_cc[libc::VTIME] = 1;
+            if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            libc::tcflush(fd, libc::TCIOFLUSH);
+        }
+        Ok(Self {
+            port: Transport::Serial(port),
+        })
+    }
+
+    /// Open the PPK2 data interface with usbfs, from its sysfs device
+    /// directory: `urbs` transfers of `size` bytes in flight
+    pub fn open_usb<P: AsRef<Path>>(sysfs_device: P, urbs: usize, size: usize) -> io::Result<Self> {
+        Ok(Self {
+            port: Transport::Usb(usbfs::UsbBulk::open(sysfs_device, urbs, size)?),
+        })
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match &mut self.port {
+            Transport::Serial(port) => port.write_all(bytes),
+            Transport::Usb(usb) => usb.send(bytes),
+        }
+    }
+
+    /// Read what arrived, 0 after 100 ms without data
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.port {
+            Transport::Serial(port) => port.read(buf),
+            Transport::Usb(usb) => usb.read(buf),
+        }
+    }
+
+    /// Stop measuring and drop what is still on its way
+    pub fn stop_and_drain(&mut self) -> io::Result<()> {
+        self.send(&[cmd::AVERAGE_STOP])?;
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.read(&mut buf)? > 0 && Instant::now() < deadline {}
+        Ok(())
+    }
+
+    /// The metadata text, up to and including `END`
+    pub fn metadata_text(&mut self) -> io::Result<String> {
+        self.send(&[cmd::GET_META_DATA])?;
+        let mut text = Vec::new();
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let n = self.read(&mut buf)?;
+            text.extend_from_slice(&buf[..n]);
+            if text.windows(3).any(|w| w == b"END") {
+                return Ok(String::from_utf8_lossy(&text).into_owned());
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "no END in the metadata: {:?}",
+                String::from_utf8_lossy(&text)
+            ),
+        ))
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) -> io::Result<()> {
+        self.send(&[cmd::SET_POWER_MODE, mode as u8])
+    }
+
+    /// Source voltage, in mV, sent big endian
+    pub fn set_source_mv(&mut self, mv: u16) -> io::Result<()> {
+        if !(SOURCE_MV_MIN..=SOURCE_MV_MAX).contains(&mv) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("source {mv} mV out of {SOURCE_MV_MIN}..={SOURCE_MV_MAX}"),
+            ));
+        }
+        let [high, low] = mv.to_be_bytes();
+        self.send(&[cmd::REGULATOR_SET, high, low])
+    }
+
+    /// Power of the device under test, on the source output
+    pub fn set_dut_power(&mut self, on: bool) -> io::Result<()> {
+        self.send(&[cmd::DEVICE_RUNNING_SET, u8::from(on)])
+    }
+
+    pub fn start_measuring(&mut self) -> io::Result<()> {
+        self.send(&[cmd::AVERAGE_START])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_fields() {
+        let word = 0xa5u32 << 24 | 0x2a << 18 | 3 << 14 | 0x1234;
+        assert_eq!(
+            Sample::decode(word),
+            Sample {
+                adc: 0x1234,
+                range: 3,
+                counter: 0x2a,
+                logic: 0xa5
+            }
+        );
+        assert_eq!(Sample::decode(u32::MAX).range, 7);
+    }
+
+    fn metadata() -> String {
+        let mut text = String::from("Calibrated: 0\n");
+        for r in 0..RANGES {
+            text += &format!("R{r}: 1000.0\nGS{r}: 0.0\nGI{r}: 1.0\nO{r}: 100.0\n");
+            text += &format!("S{r}: 0.0\nI{r}: 0.0\nUG{r}: 1.0\n");
+        }
+        text + "END\n"
+    }
+
+    #[test]
+    fn parse_metadata() {
+        let cal = Calibration::parse(&metadata()).unwrap();
+        assert_eq!(cal.r, [1000.0; RANGES]);
+        assert_eq!(cal.o, [100.0; RANGES]);
+        assert!(Calibration::parse("R0: 1\nEND").is_err());
+    }
+
+    #[test]
+    fn current_linear_without_correction() {
+        let cal = Calibration::parse(&metadata()).unwrap();
+        let sample = Sample {
+            adc: 1025,
+            range: 0,
+            counter: 0,
+            logic: 0,
+        };
+        // (1025 * 4 - 100) * 1.8 / 163840 / 1000
+        let expected = 4000.0 * 1.8 / 163_840.0 / 1000.0;
+        assert!((cal.current(&sample, 3300) - expected).abs() < 1e-12);
+    }
+}

@@ -1,0 +1,229 @@
+// SPDX-FileCopyrightText: 2026 Inria
+// SPDX-License-Identifier: CECILL-2.1
+
+//! Dating of the samples against the clock of the gateway.
+//!
+//! The PPK2 sends no time: sample n is dated with a line t = a + b n fitted
+//! over anchors (sample index, gateway time). The anchors are the rising
+//! edges of D7 when the gateway sends a pulse each second (error of about
+//! 10 us), otherwise the arrival times of the reads (error of a fraction of
+//! a millisecond once a few minutes of reads are fitted).
+
+use std::collections::VecDeque;
+
+/// Nominal sample period of the PPK2, in seconds
+pub const SAMPLE_PERIOD_S: f64 = 10e-6;
+
+/// Pulse anchors fitted: one per second
+const MAX_PULSES: usize = 120;
+/// Arrival anchors fitted: about 25 reads per second
+const MAX_ARRIVALS: usize = 3000;
+/// The pulse fit is used while its last anchor is younger than this, in
+/// samples (5 s)
+const PULSE_VALID_SAMPLES: f64 = 500_000.0;
+/// Pulses further apart than this are not compared, in seconds
+const MAX_PULSE_GAP_S: f64 = 10.0;
+
+/// Least squares line y = a + b x
+pub fn fit(points: &VecDeque<(f64, f64)>) -> Option<(f64, f64)> {
+    if points.len() < 2 {
+        return None;
+    }
+    let n = points.len() as f64;
+    // centered on the first point: indexes and times are large numbers
+    let (x0, y0) = points[0];
+    let mx = points.iter().map(|p| p.0 - x0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1 - y0).sum::<f64>() / n;
+    let sxx = points.iter().map(|p| (p.0 - x0 - mx).powi(2)).sum::<f64>();
+    let sxy = points
+        .iter()
+        .map(|p| (p.0 - x0 - mx) * (p.1 - y0 - my))
+        .sum::<f64>();
+    if sxx == 0.0 {
+        return None;
+    }
+    let b = sxy / sxx;
+    Some((y0 + my - b * (x0 + mx), b))
+}
+
+#[derive(Default)]
+pub struct SampleClock {
+    arrivals: VecDeque<(f64, f64)>,
+    pulses: VecDeque<(f64, f64)>,
+    arrival_fit: Option<(f64, f64)>,
+    pulse_fit: Option<(f64, f64)>,
+    last_arrival: Option<(f64, f64)>,
+}
+
+impl SampleClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A read ending with sample `index` (excluded) arrived at `time`
+    pub fn add_arrival(&mut self, index: u64, time: f64) {
+        let point = (index as f64, time);
+        self.last_arrival = Some(point);
+        self.arrivals.push_back(point);
+        if self.arrivals.len() > MAX_ARRIVALS {
+            self.arrivals.pop_front();
+        }
+        self.arrival_fit = fit(&self.arrivals);
+    }
+
+    /// Sample `index` is the rising edge of D7 set at `time`
+    pub fn add_pulse(&mut self, index: u64, time: f64) {
+        self.pulses.push_back((index as f64, time));
+        if self.pulses.len() > MAX_PULSES {
+            self.pulses.pop_front();
+        }
+        self.pulse_fit = fit(&self.pulses);
+    }
+
+    /// Samples missing at the pulse dated `time` on sample `index`: the
+    /// nominal count since the previous pulse minus the samples received;
+    /// negative when samples were received twice. None without a previous
+    /// pulse in the last MAX_PULSE_GAP_S seconds. The nominal period is
+    /// right within a few ppm: a few samples over 10 s.
+    pub fn missing_at_pulse(&self, index: u64, time: f64) -> Option<i64> {
+        let &(i0, t0) = self.pulses.back()?;
+        let dt = time - t0;
+        if !(0.0..MAX_PULSE_GAP_S).contains(&dt) {
+            return None;
+        }
+        Some((dt / SAMPLE_PERIOD_S).round() as i64 - (index as f64 - i0) as i64)
+    }
+
+    /// Forget the pulse anchors: the samples before them are not counted
+    /// right
+    pub fn reset_pulses(&mut self) {
+        self.pulses.clear();
+        self.pulse_fit = None;
+    }
+
+    /// Pulse anchors are used
+    pub fn pulse_locked(&self, index: u64) -> bool {
+        self.pulse_fit.is_some()
+            && self
+                .pulses
+                .back()
+                .is_some_and(|p| index as f64 - p.0 < PULSE_VALID_SAMPLES)
+    }
+
+    /// Time of sample `index`, None before the first read
+    pub fn time(&self, index: u64) -> Option<f64> {
+        let x = index as f64;
+        if self.pulse_locked(index) {
+            let (a, b) = self.pulse_fit?;
+            return Some(a + b * x);
+        }
+        if let Some((a, b)) = self.arrival_fit
+            && self.arrivals.len() >= 10
+        {
+            return Some(a + b * x);
+        }
+        let (n, t) = self.last_arrival?;
+        Some(t - (n - x) * SAMPLE_PERIOD_S)
+    }
+
+    /// Time of sample `index` from the last read only: right within the
+    /// USB latency even after samples were lost, unlike the fits (which
+    /// date the samples after a loss too early until the next pulse)
+    pub fn arrival_time(&self, index: u64) -> Option<f64> {
+        let (n, t) = self.last_arrival?;
+        Some(t - (n - index as f64) * SAMPLE_PERIOD_S)
+    }
+
+    /// Fitted sample period in seconds, from the pulses or the arrivals
+    pub fn period(&self, index: u64) -> Option<f64> {
+        if self.pulse_locked(index) {
+            return self.pulse_fit.map(|f| f.1);
+        }
+        self.arrival_fit.map(|f| f.1)
+    }
+}
+
+/// Split a time in seconds into (s, us)
+pub fn split_time(time: f64) -> (u64, u32) {
+    let mut s = time.floor();
+    let mut us = ((time - s) * 1e6).round();
+    if us >= 1e6 {
+        s += 1.0;
+        us -= 1e6;
+    }
+    (s as u64, us as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_line() {
+        let points: VecDeque<(f64, f64)> = (0..10)
+            .map(|i| (1e6 + i as f64, 1.7e9 + 2.0 * i as f64))
+            .collect();
+        let (a, b) = fit(&points).unwrap();
+        assert!((b - 2.0).abs() < 1e-9);
+        assert!((a + b * 1e6 - 1.7e9).abs() < 1e-3);
+    }
+
+    #[test]
+    fn arrivals_then_pulses() {
+        let mut clock = SampleClock::new();
+        assert_eq!(clock.time(0), None);
+        let t0 = 1_766_000_000.0;
+        let period = 10.00001e-6;
+        // reads of 4096 samples, 0.5 ms late each
+        for i in 1..=100u64 {
+            clock.add_arrival(i * 4096, t0 + (i * 4096) as f64 * period + 0.0005);
+        }
+        let t = clock.time(200_000).unwrap();
+        assert!((t - (t0 + 200_000.0 * period + 0.0005)).abs() < 1e-5);
+        assert!(!clock.pulse_locked(400_000));
+        // pulses each second, exact
+        for k in 1..=3u64 {
+            let index = (k as f64 / period).round() as u64;
+            clock.add_pulse(index, t0 + k as f64);
+        }
+        assert!(clock.pulse_locked(400_000));
+        let t = clock.time(250_000).unwrap();
+        assert!((t - (t0 + 250_000.0 * period)).abs() < 2e-5);
+        assert!((clock.period(250_000).unwrap() - period).abs() < 1e-10);
+        // pulses lost for more than 5 s: back to the arrivals
+        assert!(!clock.pulse_locked(900_000));
+    }
+
+    #[test]
+    fn missing_samples_at_pulses() {
+        let mut clock = SampleClock::new();
+        let t0 = 1_766_000_000.0;
+        assert_eq!(clock.missing_at_pulse(100_000, t0), None);
+        clock.add_pulse(100_000, t0);
+        // one second later: 100000 samples expected
+        assert_eq!(clock.missing_at_pulse(200_000, t0 + 1.0), Some(0));
+        // 1100 samples lost, and pulse dating within 20 us
+        assert_eq!(clock.missing_at_pulse(198_900, t0 + 1.000_02), Some(1102));
+        // a segment received twice
+        assert_eq!(clock.missing_at_pulse(200_512, t0 + 1.0), Some(-512));
+        // pulses too far apart, or out of order
+        assert_eq!(clock.missing_at_pulse(1_200_000, t0 + 11.0), None);
+        assert_eq!(clock.missing_at_pulse(50_000, t0 - 0.5), None);
+        clock.reset_pulses();
+        assert_eq!(clock.missing_at_pulse(200_000, t0 + 1.0), None);
+        assert!(!clock.pulse_locked(200_000));
+        // 41000 samples lost before a read ending with sample 300000: the
+        // pulse fit is 0.41 s early, the last read is not
+        clock.add_pulse(100_000, t0);
+        clock.add_pulse(200_000, t0 + 1.0);
+        clock.add_arrival(300_000, t0 + 2.41 + 0.002);
+        assert!((clock.time(299_000).unwrap() - (t0 + 1.99)).abs() < 1e-6);
+        assert!((clock.arrival_time(299_000).unwrap() - (t0 + 2.402)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn split() {
+        assert_eq!(split_time(12.5), (12, 500_000));
+        assert_eq!(split_time(12.9999999), (13, 0));
+    }
+}
