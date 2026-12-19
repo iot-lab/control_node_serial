@@ -4,6 +4,8 @@
 //! Outputs of the measures: OML files, JSON lines files and streaming, and
 //! the measures printed on stderr in debug mode
 
+pub mod collector;
+pub mod collector_protocol;
 pub mod json;
 pub mod oml;
 
@@ -25,6 +27,7 @@ pub fn strerror(e: &std::io::Error) -> String {
 pub struct Outputs {
     pub oml: Option<oml::OmlOutputs>,
     pub json: Option<json::JsonOutputs>,
+    pub collector: Option<collector::CollectorOutput>,
     pub print: bool,
 }
 
@@ -59,8 +62,25 @@ impl Outputs {
         Ok(Outputs {
             oml,
             json: Some(json),
+            collector: None,
             print,
         })
+    }
+
+    /// Measures also sent to the measures-collector at `addr`
+    pub fn add_collector(&mut self, addr: &str, node: &str, stream_period_ms: u32) {
+        self.collector = Some(collector::CollectorOutput::start(
+            addr,
+            node,
+            stream_period_ms,
+        ));
+    }
+
+    /// Periodic work without measures (collector blocks)
+    pub fn tick(&mut self) {
+        if let Some(c) = &mut self.collector {
+            c.tick();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -72,6 +92,10 @@ impl Outputs {
             json.stop();
         }
         self.json = None;
+        if let Some(c) = &mut self.collector {
+            c.stop();
+        }
+        self.collector = None;
         self.print = false;
     }
 
@@ -90,6 +114,9 @@ impl Outputs {
         if let Some(json) = &mut self.json {
             json.consumption(sec, usec, p, v, c);
         }
+        if let Some(col) = &mut self.collector {
+            col.consumption(sec, usec, p, v, c);
+        }
     }
 
     pub fn radio(&mut self, sec: u32, usec: u32, channel: u32, rssi: i32) {
@@ -101,6 +128,9 @@ impl Outputs {
         }
         if let Some(json) = &mut self.json {
             json.radio(sec, usec, channel, rssi);
+        }
+        if let Some(col) = &mut self.collector {
+            col.radio(sec, usec, channel, rssi);
         }
     }
 
@@ -138,6 +168,9 @@ impl Outputs {
         }
         if let Some(json) = &mut self.json {
             json.event(sec, usec, value, name);
+        }
+        if let Some(col) = &mut self.collector {
+            col.event(sec, usec, value, name);
         }
     }
 }

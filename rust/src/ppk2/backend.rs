@@ -46,7 +46,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 pub const USAGE: &str = "usage: ppk2_control_node_serial -t <tty> [-c <oml config>] \
 [-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
-[--pulse-line <line> [--chip <gpiochip>]]";
+[--pulse-line <line> [--chip <gpiochip>]] [--collector <host:port> [--node <name>]]";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -59,6 +59,8 @@ pub struct Args {
     pub mv: u16,
     pub pulse_line: Option<u32>,
     pub chip: String,
+    pub collector: Option<String>,
+    pub node: Option<String>,
 }
 
 pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
@@ -72,6 +74,8 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         mv: 3000,
         pulse_line: None,
         chip: "/dev/gpiochip0".into(),
+        collector: None,
+        node: None,
     };
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -104,6 +108,8 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 args.pulse_line = Some(value()?.parse().map_err(|e| format!("--pulse-line: {e}"))?)
             }
             "--chip" => args.chip = value()?,
+            "--collector" => args.collector = Some(value()?),
+            "--node" => args.node = Some(value()?),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
     }
@@ -358,6 +364,17 @@ impl Measuring {
     }
 }
 
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buffer and its length
+    let ret = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if ret != 0 {
+        return "unknown".into();
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
 fn answer(name: &str, ok: bool) {
     crate::print_msg(&format!("{name} {}\n", if ok { "ACK" } else { "NACK" }));
 }
@@ -379,6 +396,11 @@ pub fn run(args: Args) -> Result<(), String> {
         args.stream_period_ms,
     )
     .map_err(|()| "Could not start the measures outputs".to_string())?;
+    let mut outputs = outputs;
+    if let Some(addr) = &args.collector {
+        let node = args.node.clone().unwrap_or_else(hostname);
+        outputs.add_collector(addr, &node, args.stream_period_ms);
+    }
     let pulses = args.pulse_line.map(|line| {
         let pulses = Arc::new(Mutex::new(VecDeque::new()));
         let (chip, queue) = (args.chip.clone(), pulses.clone());
@@ -439,6 +461,7 @@ pub fn run(args: Args) -> Result<(), String> {
             m.sample(Sample::decode(u32::from_le_bytes(*chunk)));
         }
         pending.drain(..whole);
+        m.outputs.tick();
         if last_loss_report.elapsed() >= LOSS_REPORT_PERIOD {
             m.report_losses();
             last_loss_report = Instant::now();
