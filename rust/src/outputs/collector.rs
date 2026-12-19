@@ -2,16 +2,26 @@
 // SPDX-License-Identifier: CECILL-2.1
 
 //! Measures sent to the measures-collector (plans/measures-collector/ of
-//! iot-lab-workspace): consumption measures gathered in blocks sent every
-//! 100 ms, events and radio measures as they come. A sender thread owns
-//! the connection; the queue to it holds about a minute of blocks, past
-//! that blocks are dropped and a loss record tells the collector.
+//! iot-lab-workspace): consumption and radio measures gathered in blocks
+//! sent every 100 ms, events and sniffer records as they come. A sender
+//! thread owns the connection; the queue to it holds about a minute of
+//! consumption blocks, past that records are dropped and a loss record
+//! tells the collector.
+//!
+//! The gateway kills the process 5 s after SIGTERM: every network wait is
+//! bounded (connect, write, answer to the end) and the stop gives up after
+//! STOP_TIMEOUT.
+//!
+//! Records still in the socket buffers when a connection breaks are lost
+//! without a loss record: only the records written since the connection
+//! was last seen open are counted.
 
-use std::io::{BufWriter, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,113 +31,306 @@ use crate::print_error;
 const BLOCK_PERIOD: Duration = Duration::from_millis(100);
 /// A block never holds more (u16 count of the protocol)
 const BLOCK_MAX: usize = 8192;
-/// Records queued for the sender: about a minute at one block each 100 ms
+/// Records queued for the sender: about a minute at one consumption block
+/// each 100 ms (radio blocks, events and sniffer records share it)
 const QUEUE: usize = 600;
 const RECONNECT_PERIOD: Duration = Duration::from_secs(1);
+/// For all the addresses of the collector host
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// A collector that no longer reads: the connection is given up
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A collector that refuses the session closes the connection right after
+/// the hello; it answers nothing before the end otherwise
+const HELLO_WAIT: Duration = Duration::from_millis(200);
 /// Wait for the collector to close the files at the end
-const END_TIMEOUT: Duration = Duration::from_secs(10);
+const END_TIMEOUT: Duration = Duration::from_secs(2);
+/// Whole stop of the output, below the 5 s after which the gateway kills
+const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+/// Encoded records written to the socket past this size
+const OUT_FLUSH: usize = 64 * 1024;
 
 enum Msg {
     Record(Record),
     Stop,
 }
 
-pub struct CollectorOutput {
-    tx: SyncSender<Msg>,
-    sender: Option<JoinHandle<()>>,
-    stopping: Arc<AtomicBool>,
-    block: Option<ConsumptionBlock>,
-    block_start: Instant,
-    /// Measures dropped because the queue was full, not reported yet
-    dropped: u64,
+/// Measures of a record, the samples of a loss record
+fn count(record: &Record) -> u64 {
+    match record {
+        Record::Consumption(b) => b.measures.len() as u64,
+        Record::Radio { measures, .. } => measures.len() as u64,
+        Record::Loss(n) => *n,
+        Record::Hello { .. } | Record::End => 0,
+        Record::Event { .. } | Record::Sniffer { .. } => 1,
+    }
 }
 
-fn connect(addr: &str, hello: &Record) -> std::io::Result<BufWriter<TcpStream>> {
-    let sock = TcpStream::connect(addr)?;
+enum ConnectError {
+    Refused,
+    Io(io::Error),
+}
+
+impl From<io::Error> for ConnectError {
+    fn from(e: io::Error) -> Self {
+        ConnectError::Io(e)
+    }
+}
+
+/// Connection with the hello sent and not refused
+fn connect(addr: &str, hello: &Record) -> Result<TcpStream, ConnectError> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut error = io::Error::new(ErrorKind::InvalidInput, "no address");
+    let mut sock = None;
+    for a in addr.to_socket_addrs()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&a, left) {
+            Ok(s) => {
+                sock = Some(s);
+                break;
+            }
+            Err(e) => error = e,
+        }
+    }
+    let mut sock = sock.ok_or(error)?;
     sock.set_nodelay(true)?;
-    let mut w = BufWriter::with_capacity(64 * 1024, sock);
-    protocol::write_record(&mut w, hello)?;
-    w.flush()?;
-    Ok(w)
+    sock.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let mut out = Vec::new();
+    protocol::encode(hello, &mut out);
+    sock.write_all(&out)?;
+    sock.set_read_timeout(Some(HELLO_WAIT))?;
+    let mut b = [0u8; 1];
+    match sock.peek(&mut b) {
+        Ok(0) => Err(ConnectError::Refused),
+        Ok(_) => Err(ConnectError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            "unexpected answer to the hello",
+        ))),
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(sock),
+        Err(e) if e.kind() == ErrorKind::ConnectionReset => Err(ConnectError::Refused),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The peer closed or reset the connection (checked without waiting)
+fn closed_by_peer(sock: &TcpStream) -> bool {
+    let mut b = 0u8;
+    // SAFETY: one byte buffer on the stack, descriptor owned by sock
+    let n = unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            &mut b as *mut u8 as *mut libc::c_void,
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted);
+    }
+    false
 }
 
 /// Owns the connection: records written in order, reconnection every
 /// second while the collector is unreachable (records kept in the queue),
 /// until the output stops: the records left are then lost
-fn sender(addr: String, hello: Record, rx: Receiver<Msg>, stopping: Arc<AtomicBool>) {
-    let mut conn: Option<BufWriter<TcpStream>> = None;
-    let mut last_attempt: Option<Instant> = None;
-    let mut reported = false;
-    let mut pending: Option<Record> = None;
-    loop {
-        let msg = match pending.take() {
-            Some(r) => Msg::Record(r),
-            None => match rx.recv() {
+struct Sender {
+    addr: String,
+    hello: Record,
+    stopping: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
+    conn: Option<TcpStream>,
+    /// Records encoded, not written to the socket yet
+    out: Vec<u8>,
+    last_attempt: Option<Instant>,
+    last_flush: Instant,
+    /// One error message until the connection works again
+    reported: bool,
+    /// Measures and losses of the records written since the connection
+    /// was last seen open: lost if it turns out closed
+    unconfirmed: u64,
+    /// Lost with a connection, reported on the next one
+    lost: u64,
+}
+
+impl Sender {
+    fn run(mut self, rx: Receiver<Msg>) {
+        loop {
+            let msg = match rx.try_recv() {
                 Ok(m) => m,
-                Err(_) => Msg::Stop,
-            },
-        };
-        let record = match msg {
-            Msg::Record(r) => r,
-            Msg::Stop => Record::End,
-        };
-        while conn.is_none() {
-            if last_attempt.is_some_and(|t| t.elapsed() < RECONNECT_PERIOD) {
-                thread::sleep(RECONNECT_PERIOD - last_attempt.unwrap().elapsed());
-            }
-            last_attempt = Some(Instant::now());
-            match connect(&addr, &hello) {
-                Ok(c) => conn = Some(c),
-                Err(e) if !reported => {
-                    print_error(&format!("collector {addr}: {e}\n"));
-                    reported = true;
+                Err(TryRecvError::Disconnected) => Msg::Stop,
+                Err(TryRecvError::Empty) => {
+                    // nothing else waits: what is written goes out in one
+                    // segment
+                    if let Err(e) = self.flush()
+                        && !self.failed(&e)
+                    {
+                        return;
+                    }
+                    rx.recv().unwrap_or(Msg::Stop)
                 }
-                Err(_) => {}
-            }
-            if conn.is_none() && (record == Record::End || stopping.load(Ordering::Relaxed)) {
-                if record != Record::End {
-                    print_error(&format!(
-                        "collector {addr}: unreachable at the end, measures lost\n"
-                    ));
-                }
+            };
+            let record = match msg {
+                Msg::Record(r) => r,
+                Msg::Stop => Record::End,
+            };
+            let end = record == Record::End;
+            if !self.connected(end) {
                 return;
             }
-        }
-        let w = conn.as_mut().unwrap();
-        let end = record == Record::End;
-        let sent = protocol::write_record(w, &record).and_then(|()| w.flush());
-        if let Err(e) = sent {
-            // a collector that refuses the session accepts the connection
-            // then closes it: one message until a record goes through
-            if !reported {
-                print_error(&format!("collector {addr}: {e}\n"));
-                reported = true;
+            self.encode(&record);
+            let due =
+                end || self.out.len() >= OUT_FLUSH || self.last_flush.elapsed() >= BLOCK_PERIOD;
+            if due && let Err(e) = self.flush() {
+                if !self.failed(&e) {
+                    return;
+                }
+                continue;
             }
-            conn = None;
-            if stopping.load(Ordering::Relaxed) {
-                print_error(&format!(
-                    "collector {addr}: not reached at the end, measures lost\n"
-                ));
+            if end {
+                self.wait_end();
                 return;
             }
-            // sent again on the next connection: its lines may be written
-            // twice
-            pending = Some(record);
-            continue;
-        }
-        reported = false;
-        if end {
-            let sock = conn.take().unwrap().into_inner().ok();
-            if let Some(mut sock) = sock {
-                let _ = sock.set_read_timeout(Some(END_TIMEOUT));
-                let mut ack = [0u8; 1];
-                if sock.read_exact(&mut ack).is_err() || ack[0] != protocol::END {
-                    print_error(&format!("collector {addr}: no answer to the end\n"));
-                }
-            }
-            return;
         }
     }
+
+    fn encode(&mut self, record: &Record) {
+        protocol::encode(record, &mut self.out);
+        self.unconfirmed += count(record);
+    }
+
+    /// Connected, or false when the sender ends: session refused, or
+    /// collector unreachable at the end
+    fn connected(&mut self, end: bool) -> bool {
+        while self.conn.is_none() {
+            if let Some(t) = self.last_attempt {
+                let elapsed = t.elapsed();
+                if elapsed < RECONNECT_PERIOD {
+                    thread::sleep(RECONNECT_PERIOD - elapsed);
+                }
+            }
+            self.last_attempt = Some(Instant::now());
+            match connect(&self.addr, &self.hello) {
+                Ok(sock) => {
+                    self.conn = Some(sock);
+                    self.last_flush = Instant::now();
+                    if self.lost > 0 {
+                        let lost = std::mem::take(&mut self.lost);
+                        self.encode(&Record::Loss(lost));
+                    }
+                }
+                Err(ConnectError::Refused) => {
+                    print_error(&format!(
+                        "collector {}: session refused, measures not sent\n",
+                        self.addr
+                    ));
+                    self.dead.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                Err(ConnectError::Io(e)) => {
+                    if !self.reported {
+                        print_error(&format!("collector {}: {e}\n", self.addr));
+                        self.reported = true;
+                    }
+                }
+            }
+            if self.conn.is_none() && (end || self.stopping.load(Ordering::Relaxed)) {
+                if !end {
+                    print_error(&format!(
+                        "collector {}: unreachable at the end, measures lost\n",
+                        self.addr
+                    ));
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Records written, then the connection checked open
+    fn flush(&mut self) -> io::Result<()> {
+        let Some(sock) = &mut self.conn else {
+            return Ok(());
+        };
+        if !self.out.is_empty() {
+            sock.write_all(&self.out)?;
+            self.out.clear();
+        }
+        if closed_by_peer(sock) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "connection closed by the collector",
+            ));
+        }
+        self.unconfirmed = 0;
+        self.reported = false;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    /// Connection given up; false when the sender ends (stopping)
+    fn failed(&mut self, e: &io::Error) -> bool {
+        if !self.reported {
+            print_error(&format!("collector {}: {e}\n", self.addr));
+            self.reported = true;
+        }
+        self.lost += self.unconfirmed;
+        self.unconfirmed = 0;
+        self.out.clear();
+        self.conn = None;
+        if self.stopping.load(Ordering::Relaxed) {
+            print_error(&format!(
+                "collector {}: not reached at the end, measures lost\n",
+                self.addr
+            ));
+            return false;
+        }
+        true
+    }
+
+    /// Answer of the collector to the end record: files closed
+    fn wait_end(&mut self) {
+        let Some(mut sock) = self.conn.take() else {
+            return;
+        };
+        let _ = sock.set_read_timeout(Some(END_TIMEOUT));
+        let mut ack = [0u8; 1];
+        if sock.read_exact(&mut ack).is_err() || ack[0] != protocol::END {
+            print_error(&format!("collector {}: no answer to the end\n", self.addr));
+        }
+    }
+}
+
+pub struct CollectorOutput {
+    addr: String,
+    tx: SyncSender<Msg>,
+    sender: Option<JoinHandle<()>>,
+    /// Disconnected when the sender thread ends
+    done: Receiver<()>,
+    stopping: Arc<AtomicBool>,
+    /// Session refused: measures no longer sent
+    dead: Arc<AtomicBool>,
+    block: Option<ConsumptionBlock>,
+    block_start: Instant,
+    /// Radio block: base time and (dt us, channel, rssi)
+    radio_sec: u32,
+    radio_usec: u32,
+    radio: Vec<(u32, u8, i8)>,
+    radio_start: Instant,
+    /// Measures dropped because the queue was full, not reported yet
+    dropped: u64,
+}
+
+/// Offset of `time_us` in a block based at `base_us`, if it fits
+fn block_dt(base_us: u64, time_us: u64) -> Option<u32> {
+    time_us
+        .checked_sub(base_us)
+        .and_then(|dt| u32::try_from(dt).ok())
 }
 
 impl CollectorOutput {
@@ -135,46 +338,70 @@ impl CollectorOutput {
     /// collector for the experiment of the node
     pub fn start(addr: &str, node: &str, stream_period_ms: u32, token: &str) -> CollectorOutput {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let (done_tx, done) = mpsc::channel::<()>();
         let hello = Record::Hello {
             version: protocol::VERSION,
             stream_period_ms,
             node: node.to_string(),
             token: token.to_string(),
         };
-        let addr = addr.to_string();
         let stopping = Arc::new(AtomicBool::new(false));
-        let flag = stopping.clone();
-        let sender = thread::spawn(move || sender(addr, hello, rx, flag));
+        let dead = Arc::new(AtomicBool::new(false));
+        let s = Sender {
+            addr: addr.to_string(),
+            hello,
+            stopping: stopping.clone(),
+            dead: dead.clone(),
+            conn: None,
+            out: Vec::with_capacity(OUT_FLUSH),
+            last_attempt: None,
+            last_flush: Instant::now(),
+            reported: false,
+            unconfirmed: 0,
+            lost: 0,
+        };
+        let sender = thread::spawn(move || {
+            let _done = done_tx;
+            s.run(rx);
+        });
         CollectorOutput {
+            addr: addr.to_string(),
             tx,
             sender: Some(sender),
+            done,
             stopping,
+            dead,
             block: None,
             block_start: Instant::now(),
+            radio_sec: 0,
+            radio_usec: 0,
+            radio: Vec::new(),
+            radio_start: Instant::now(),
             dropped: 0,
         }
     }
 
+    fn dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
     fn queue(&mut self, record: Record) {
-        let count = match &record {
-            Record::Consumption(b) => b.measures.len() as u64,
-            Record::Radio { measures, .. } => measures.len() as u64,
-            _ => 1,
-        };
+        if self.dead() {
+            return;
+        }
+        let n = count(&record);
         if self.dropped > 0 {
             match self.tx.try_send(Msg::Record(Record::Loss(self.dropped))) {
                 Ok(()) => self.dropped = 0,
                 Err(_) => {
-                    self.dropped += count;
+                    self.dropped += n;
                     return;
                 }
             }
         }
         match self.tx.try_send(Msg::Record(record)) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped += count
-            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => self.dropped += n,
         }
     }
 
@@ -184,9 +411,23 @@ impl CollectorOutput {
         }
     }
 
+    fn send_radio(&mut self) {
+        if !self.radio.is_empty() {
+            let measures = std::mem::take(&mut self.radio);
+            self.queue(Record::Radio {
+                sec: self.radio_sec,
+                usec: self.radio_usec,
+                measures,
+            });
+        }
+    }
+
     /// p, v, c NaN when not measured: the fields of the first measure of
     /// a block are the fields of the block
     pub fn consumption(&mut self, sec: u32, usec: u32, p: f64, v: f64, c: f64) {
+        if self.dead() {
+            return;
+        }
         let fields = [p, v, c]
             .iter()
             .zip([protocol::POWER, protocol::VOLTAGE, protocol::CURRENT])
@@ -195,10 +436,7 @@ impl CollectorOutput {
         let time_us = u64::from(sec) * 1_000_000 + u64::from(usec);
         let fits = self.block.as_ref().is_some_and(|b| {
             let base = u64::from(b.sec) * 1_000_000 + u64::from(b.usec);
-            b.fields == fields
-                && b.measures.len() < BLOCK_MAX
-                && time_us >= base
-                && time_us - base <= u64::from(u32::MAX)
+            b.fields == fields && b.measures.len() < BLOCK_MAX && block_dt(base, time_us).is_some()
         });
         if !fits || self.block_start.elapsed() >= BLOCK_PERIOD {
             self.send_block();
@@ -213,20 +451,38 @@ impl CollectorOutput {
             self.block_start = Instant::now();
         }
         let base = u64::from(b.sec) * 1_000_000 + u64::from(b.usec);
-        let values = [p, v, c]
-            .into_iter()
-            .filter(|x| !x.is_nan())
-            .map(|x| x as f32)
-            .collect();
+        let mut values = Vec::with_capacity(protocol::field_count(fields));
+        values.extend(
+            [p, v, c]
+                .into_iter()
+                .filter(|x| !x.is_nan())
+                .map(|x| x as f32),
+        );
         b.measures.push(((time_us - base) as u32, values));
     }
 
     pub fn radio(&mut self, sec: u32, usec: u32, channel: u32, rssi: i32) {
-        self.queue(Record::Radio {
-            sec,
-            usec,
-            measures: vec![(0, channel as u8, rssi as i8)],
-        });
+        if self.dead() {
+            return;
+        }
+        let time_us = u64::from(sec) * 1_000_000 + u64::from(usec);
+        if !self.radio.is_empty() {
+            let base = u64::from(self.radio_sec) * 1_000_000 + u64::from(self.radio_usec);
+            if self.radio.len() >= BLOCK_MAX
+                || block_dt(base, time_us).is_none()
+                || self.radio_start.elapsed() >= BLOCK_PERIOD
+            {
+                self.send_radio();
+            }
+        }
+        if self.radio.is_empty() {
+            self.radio_sec = sec;
+            self.radio_usec = usec;
+            self.radio_start = Instant::now();
+        }
+        let base = u64::from(self.radio_sec) * 1_000_000 + u64::from(self.radio_usec);
+        self.radio
+            .push(((time_us - base) as u32, channel as u8, rssi as i8));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -247,7 +503,7 @@ impl CollectorOutput {
             rssi: rssi as i8,
             lqi: lqi as u8,
             crc_ok,
-            length: length as u8,
+            length: u8::try_from(length).unwrap_or(u8::MAX),
         });
     }
 
@@ -265,19 +521,58 @@ impl CollectorOutput {
         if self.block_start.elapsed() >= BLOCK_PERIOD {
             self.send_block();
         }
+        if self.radio_start.elapsed() >= BLOCK_PERIOD {
+            self.send_radio();
+        }
     }
 
-    /// Last block, end record, answer of the collector (files closed)
+    /// Queued unless the queue stays full until `deadline`
+    fn send_until(&self, mut msg: Msg, deadline: Instant) -> bool {
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => return true,
+                Err(TrySendError::Disconnected(_)) => return false,
+                Err(TrySendError::Full(m)) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    msg = m;
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    /// Last blocks, end record, answer of the collector (files closed),
+    /// given up after STOP_TIMEOUT
     pub fn stop(&mut self) {
+        let deadline = Instant::now() + STOP_TIMEOUT;
         self.stopping.store(true, Ordering::Relaxed);
         self.send_block();
-        if self.dropped > 0 {
-            let _ = self.tx.send(Msg::Record(Record::Loss(self.dropped)));
+        self.send_radio();
+        if self.dropped > 0
+            && !self.dead()
+            && self.send_until(Msg::Record(Record::Loss(self.dropped)), deadline)
+        {
             self.dropped = 0;
         }
-        let _ = self.tx.send(Msg::Stop);
-        if let Some(h) = self.sender.take() {
-            let _ = h.join();
+        self.send_until(Msg::Stop, deadline);
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.done.recv_timeout(left) {
+            Err(RecvTimeoutError::Timeout) => {
+                print_error(&format!(
+                    "collector {}: no end after {} s, measures lost\n",
+                    self.addr,
+                    STOP_TIMEOUT.as_secs()
+                ));
+                // the sender thread is left, ended with the process
+                self.sender = None;
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(h) = self.sender.take() {
+                    let _ = h.join();
+                }
+            }
         }
     }
 }
@@ -380,14 +675,33 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3));
     }
 
+    /// Records of one connection, until the end (answered) or the end of
+    /// the stream
+    fn read_session(s: &mut TcpStream) -> Vec<Record> {
+        let mut buf = Vec::new();
+        let mut records = Vec::new();
+        while let Ok(Some(r)) = protocol::read_record(s, &mut buf) {
+            let end = r == Record::End;
+            records.push(r);
+            if end {
+                s.write_all(&[protocol::END]).unwrap();
+                break;
+            }
+        }
+        records
+    }
+
     #[test]
     fn collector_refusing_the_session() {
         // accepts the connections, reads the hello, closes: the output
-        // must still stop, with one error message
+        // stops sending, without retries
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = accepted.clone();
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
+                n.fetch_add(1, Ordering::Relaxed);
                 let mut s = s;
                 let mut buf = Vec::new();
                 let _ = protocol::read_record(&mut s, &mut buf);
@@ -395,14 +709,123 @@ mod tests {
             }
         });
         let mut out = CollectorOutput::start(&addr, "n", 0, "wrong");
-        for i in 0..5 {
+        for i in 0..50 {
             out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
-            thread::sleep(Duration::from_millis(30));
+            out.radio(1, i, 11, -50);
+            out.tick();
+            thread::sleep(Duration::from_millis(50));
         }
-        out.tick();
-        thread::sleep(Duration::from_millis(300));
+        assert!(out.dead());
         let t = Instant::now();
         out.stop();
-        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert_eq!(accepted.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stop_with_a_collector_that_never_reads() {
+        // accepts, never reads nor answers: the stop still ends in time
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let peer = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(8));
+            drop(s);
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        // more than the socket buffers hold
+        for i in 0..(BLOCK_MAX as u32 * 400) {
+            out.consumption(i / 1_000_000, i % 1_000_000, f64::NAN, f64::NAN, 0.5);
+        }
+        let t = Instant::now();
+        out.stop();
+        let elapsed = t.elapsed();
+        assert!(
+            elapsed < STOP_TIMEOUT + Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+        drop(peer);
+    }
+
+    #[test]
+    fn radio_measures_in_blocks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_session(&mut s)
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        for i in 0..1000u32 {
+            out.radio(5, i * 1000, 11 + i % 16, -(i as i32 % 90));
+        }
+        out.stop();
+        let records = collector.join().unwrap();
+        let radio: Vec<&Record> = records
+            .iter()
+            .filter(|r| matches!(r, Record::Radio { .. }))
+            .collect();
+        assert!(!radio.is_empty() && radio.len() <= 3, "{}", radio.len());
+        let mut times = Vec::new();
+        for r in radio {
+            if let Record::Radio {
+                sec,
+                usec,
+                measures,
+            } = r
+            {
+                for (dt, channel, rssi) in measures {
+                    let (s, u) = protocol::add_us(*sec, *usec, *dt);
+                    times.push((s, u, *channel, *rssi));
+                }
+            }
+        }
+        assert_eq!(times.len(), 1000);
+        assert_eq!(times[0], (5, 0, 11, 0));
+        assert_eq!(times[999], (5, 999_000, 18, -9));
+    }
+
+    #[test]
+    fn loss_after_a_closed_connection() {
+        // the first connection is closed by the collector after the
+        // hello wait: the block written on it then is counted as lost on
+        // the second one
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let hello = protocol::read_record(&mut s, &mut buf).unwrap();
+            assert!(matches!(hello, Some(Record::Hello { .. })));
+            thread::sleep(Duration::from_millis(400));
+            drop(s);
+            let (mut s, _) = listener.accept().unwrap();
+            read_session(&mut s)
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        // connected at the first record
+        out.event(0, 0, 1, "gpio0");
+        thread::sleep(Duration::from_millis(800));
+        for i in 0..3 {
+            out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
+        }
+        thread::sleep(Duration::from_millis(150));
+        out.tick();
+        thread::sleep(Duration::from_millis(100));
+        out.consumption(2, 0, f64::NAN, f64::NAN, 0.25);
+        out.stop();
+        let records = collector.join().unwrap();
+        assert!(matches!(records[0], Record::Hello { .. }));
+        assert_eq!(records[1], Record::Loss(3));
+        assert_eq!(
+            records[2],
+            Record::Consumption(ConsumptionBlock {
+                sec: 2,
+                usec: 0,
+                fields: protocol::CURRENT,
+                measures: vec![(0, vec![0.25])],
+            })
+        );
+        assert_eq!(records[3], Record::End);
     }
 }
