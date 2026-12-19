@@ -136,6 +136,25 @@ mod tests {
         assert!(parse("config_consumption_measure start 3.3V p 1").is_err());
     }
 
+    fn samples(line: &str) -> u32 {
+        match parse(line) {
+            Ok(Command::Consumption(Some(config))) => config.samples,
+            other => panic!("not a consumption start: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn consumption_sample_counts() {
+        let cmd = |period: u32, average: u32| {
+            format!("config_consumption_measure start 3.3V p 1 v 1 c 1 -p {period} -a {average}")
+        };
+        assert_eq!(samples(&cmd(10, 1)), 1);
+        assert_eq!(samples(&cmd(20, 1)), 2);
+        assert_eq!(samples(&cmd(100_000, 1)), 10_000);
+        // the largest measure, 10.24 M samples, no overflow
+        assert_eq!(samples(&cmd(100_000, 1024)), 10_240_000);
+    }
+
     #[test]
     fn gpio() {
         assert_eq!(
