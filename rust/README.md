@@ -33,6 +33,14 @@ Parity check with a capture of the bytes read from the control node
 
     cargo run --release --example replay -- <tty bytes> -c <oml.xml> [-j stream=path]...
 
+Parity of the JSON lines files, the streaming socket and OML with the C
+tool: `tools/parity_harness.py` feeds the same bytes to a binary through a
+pty (all streams, a TCP listener, OML with `OML=1`); run it for the C and
+the Rust binary in the image of `../Dockerfile` (liboml2) and compare the
+outputs. `tools/event_frames.py` appends event frames to a capture.
+
+    python3 tools/parity_harness.py <binary> <tty bytes> <out dir> [period_ms]
+
 PPK2 bench (sample rate, losses, dating), on a gateway with a PPK2:
 
     ppk2_bench info <tty>
