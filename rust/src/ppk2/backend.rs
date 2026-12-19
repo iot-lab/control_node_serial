@@ -46,7 +46,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 pub const USAGE: &str = "usage: ppk2_control_node_serial -t <tty> [-c <oml config>] \
 [-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
-[--pulse-line <line> [--chip <gpiochip>]] [--collector <host:port> [--node <name>]]";
+[--pulse-line <line> [--chip <gpiochip>]] [-m <host:port> [-n <name>]]";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -108,8 +108,8 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
                 args.pulse_line = Some(value()?.parse().map_err(|e| format!("--pulse-line: {e}"))?)
             }
             "--chip" => args.chip = value()?,
-            "--collector" => args.collector = Some(value()?),
-            "--node" => args.node = Some(value()?),
+            "-m" | "--collector" => args.collector = Some(value()?),
+            "-n" | "--node" => args.node = Some(value()?),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
     }
@@ -531,6 +531,12 @@ mod tests {
         assert_eq!(a.stream_period_ms, 1000);
         assert!(a.debug);
         assert_eq!(a.oml_config.as_deref(), Some("oml.xml"));
+        // the options of control_node_serial_interface, the long ones kept
+        let a = p(&["-t", "/dev/x", "-m", "site:30150", "-n", "custom_2"]).unwrap();
+        assert_eq!(a.collector.as_deref(), Some("site:30150"));
+        assert_eq!(a.node.as_deref(), Some("custom_2"));
+        let a = p(&["-t", "/dev/x", "--collector", "site:30150", "--node", "c"]).unwrap();
+        assert_eq!(a.collector.as_deref(), Some("site:30150"));
         for bad in [
             &["-j", "x.jsonl"][..],
             &["-t", "/dev/x", "-j", "other=x"],
