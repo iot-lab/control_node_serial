@@ -174,6 +174,12 @@ impl Decoder {
             ));
             return;
         }
+        // the length counts the 2 bytes of the FCS: shorter is a corrupted
+        // frame
+        if pkt_len < 2 {
+            print_error(&format!("Invalid sniff pkt len: {pkt_len} < 2(frame)\n"));
+            return;
+        }
         // ZEP header and frame: the C code sent one more byte (len counts
         // the frame type byte)
         if let Some(sniffer) = &self.sniffer {
@@ -184,7 +190,7 @@ impl Decoder {
         let rssi = zep[23] as i8 as i32;
         let sec = u32_be(&zep[9..]).wrapping_sub(JAN_1970);
         let usec = ((u32_be(&zep[13..]) as u64 * 1_000_000) >> 32) as u32;
-        let length = (pkt_len as i32 - 2) as u32;
+        let length = u32::from(pkt_len) - 2;
         self.outputs
             .lock()
             .unwrap()
@@ -221,5 +227,46 @@ impl Decoder {
             CONFIG_RADIO_MEAS => print_msg("config_ack config_radio_measure\n"),
             _ => print_error(&format!("Unkown ACK frame 0x{ack_type:02x}\n")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outputs::json::JsonOutputs;
+
+    /// Sniffer frame of a ZEP header and a frame of `pkt_len` bytes
+    fn sniffer_frame(pkt_len: u8) -> ([u8; 256], usize) {
+        let mut data = [0u8; 256];
+        data[0] = RADIO_SNIFFER_FRAME;
+        let zep = &mut data[1..];
+        zep[4] = 26;
+        zep[8] = 255;
+        zep[9..13].copy_from_slice(&(JAN_1970 + 10).to_be_bytes());
+        zep[23] = (-40i8) as u8;
+        zep[31] = pkt_len;
+        (data, 1 + 32 + pkt_len as usize)
+    }
+
+    #[test]
+    fn sniffer_length_below_2_dropped() {
+        let dir = std::env::temp_dir().join(format!("cns-measures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl").to_string_lossy().into_owned();
+        let json = JsonOutputs::start(&[None, None, None, Some(path.clone())], None, 0).unwrap();
+        let outputs = Arc::new(Mutex::new(Outputs {
+            json: Some(json),
+            ..Default::default()
+        }));
+        let mut decoder = Decoder::new(outputs.clone(), None, Arc::new(Mutex::new(None)));
+        for pkt_len in [0, 1, 2] {
+            let (data, len) = sniffer_frame(pkt_len);
+            decoder.decode(&data, len);
+        }
+        outputs.lock().unwrap().stop();
+        let lines = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(lines.lines().count(), 1, "{lines}");
+        assert!(lines.contains("\"length\":0"), "{lines}");
     }
 }
