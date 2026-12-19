@@ -4,6 +4,7 @@
 //! Measures as JSON lines: files, one per stream, and the streaming socket
 //! (a local Fluent Bit), with the consumption averaged over windows
 
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::ToSocketAddrs;
@@ -37,19 +38,20 @@ struct Line {
 impl Line {
     fn begin(stream_key: bool, stream: usize, sec: u32, usec: u32) -> Line {
         let mut l = Line {
-            buf: String::from("{"),
+            buf: String::with_capacity(LINE_MAX_LEN),
             first_key: true,
         };
+        l.buf.push('{');
         if stream_key {
             l.key("stream");
-            l.buf.push_str(&format!("\"{}\"", STREAMS[stream]));
+            let _ = write!(l.buf, "\"{}\"", STREAMS[stream]);
             l.key("time");
-            l.buf.push_str(&format!("\"{sec}.{usec:06}\""));
+            let _ = write!(l.buf, "\"{sec}.{usec:06}\"");
         } else {
             l.key("timestamp_s");
-            l.buf.push_str(&sec.to_string());
+            let _ = write!(l.buf, "{sec}");
             l.key("timestamp_us");
-            l.buf.push_str(&usec.to_string());
+            let _ = write!(l.buf, "{usec}");
         }
         l
     }
@@ -58,7 +60,9 @@ impl Line {
         if !self.first_key {
             self.buf.push(',');
         }
-        self.buf.push_str(&format!("\"{key}\":"));
+        self.buf.push('"');
+        self.buf.push_str(key);
+        self.buf.push_str("\":");
         self.first_key = false;
     }
 
