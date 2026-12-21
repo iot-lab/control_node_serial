@@ -13,6 +13,10 @@ outputs (OML files, JSON lines files, streaming socket):
   node. Consumption averaged on the gateway from the 100 kS/s samples,
   events of the logic inputs D0 to D6, samples dated by a pulse of the
   gateway on D7 (`--pulse-line`), losses of the USB stream reported.
+  Without the pulse line, the samples are dated by the arrival times of
+  the USB reads: about 4.7 ms late on a Raspberry Pi 2 (not corrected, the
+  delay depends on the gateway). With it, within a few us of the gateway
+  clock.
 
     cargo build --release
     cargo test

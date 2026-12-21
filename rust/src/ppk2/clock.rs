@@ -5,9 +5,14 @@
 //!
 //! The PPK2 sends no time: sample n is dated with a line t = a + b n fitted
 //! over anchors (sample index, gateway time). The anchors are the rising
-//! edges of D7 when the gateway sends a pulse each second (error of about
-//! 10 us), otherwise the arrival times of the reads (error of a fraction of
-//! a millisecond once a few minutes of reads are fitted).
+//! edges of D7 when the gateway sends a pulse each second: samples dated
+//! within a few us of the gateway clock (Raspberry Pi 2, 2026-12-20: 10.5 us
+//! deviation of one pulse from the line of the others, averaged by the
+//! fit). Without the pulse line, the anchors are the arrival times of the
+//! reads, late by the time the samples spend in the PPK2 and the USB stack:
+//! the samples are dated about 4.7 ms late (same test, almost constant,
+//! 4.5 us deviation). This delay is documented, not corrected: it depends
+//! on the gateway, its kernel and its USB load.
 
 use std::collections::VecDeque;
 
