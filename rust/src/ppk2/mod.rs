@@ -161,12 +161,12 @@ const HIGHEST_RANGE: u8 = 4;
 /// moving average, as the Power Profiler application of Nordic does (same
 /// number of samples and weights), for the same values.
 ///
-/// The shunt changes with the range, so does the voltage of the DUT by some
-/// tens of mV: its capacitors charge or discharge. Going up at 5 mA the first
-/// samples read about 43, 20 and 11 mA for 5.7 mA; the PPK2 goes down again
-/// under 6 mA, so between 5 and 6 mA it keeps changing. Measured with the
-/// radio of a nRF52840 receiving all the time, 5.7 mA (2026-12-22): 7.2 mA on
-/// average without the smoothing, 6.2 mA with it.
+/// These samples read too high, because of an induced inductance according
+/// to the documentation of that application (cause not checked here). Going
+/// up at 5 mA they read about 43, 20 and 11 mA for 5.7 mA; the PPK2 goes
+/// down again under 6 mA, so between 5 and 6 mA it keeps changing. Measured
+/// with the radio of a nRF52840 receiving all the time, 5.7 mA (2026-12-22):
+/// 7.2 mA on average without the smoothing, 6.2 mA with it.
 #[derive(Default)]
 pub struct RangeSmoother {
     range: Option<u8>,
