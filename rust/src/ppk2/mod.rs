@@ -147,6 +147,61 @@ impl Calibration {
     }
 }
 
+/// Samples replaced after a change of range
+const SMOOTHED_SAMPLES: u8 = 3;
+/// Weights of a new sample in the moving averages: the one used after a
+/// change to the ranges 0 to 3, the slower one after a change to the range 4
+const FAST_WEIGHT: f64 = 0.18;
+const SLOW_WEIGHT: f64 = 0.06;
+/// First samples of the range 4, left out of the averages
+const SKIPPED_SAMPLES: u8 = 2;
+const HIGHEST_RANGE: u8 = 4;
+
+/// Replaces the first samples after a change of the measuring range by a
+/// moving average, as the Power Profiler application of Nordic does (same
+/// number of samples and weights), for the same values.
+///
+/// The shunt changes with the range, so does the voltage of the DUT by some
+/// tens of mV: its capacitors charge or discharge. Going up at 5 mA the first
+/// samples read about 43, 20 and 11 mA for 5.7 mA; the PPK2 goes down again
+/// under 6 mA, so between 5 and 6 mA it keeps changing. Measured with the
+/// radio of a nRF52840 receiving all the time, 5.7 mA (2026-12-22): 7.2 mA on
+/// average without the smoothing, 6.2 mA with it.
+#[derive(Default)]
+pub struct RangeSmoother {
+    range: Option<u8>,
+    /// Samples since the last change of range
+    since: u8,
+    fast: f64,
+    slow: f64,
+}
+
+impl RangeSmoother {
+    /// The current to use for a sample measured in `range`
+    pub fn apply(&mut self, current: f64, range: u8) -> f64 {
+        let Some(last) = self.range.replace(range) else {
+            (self.fast, self.slow) = (current, current);
+            self.since = SMOOTHED_SAMPLES;
+            return current;
+        };
+        self.since = if range == last {
+            self.since.saturating_add(1)
+        } else {
+            0
+        };
+        let highest = range == HIGHEST_RANGE;
+        if !(highest && self.since < SKIPPED_SAMPLES) {
+            self.fast += FAST_WEIGHT * (current - self.fast);
+            self.slow += SLOW_WEIGHT * (current - self.slow);
+        }
+        match (self.since < SMOOTHED_SAMPLES, highest) {
+            (false, _) => current,
+            (true, false) => self.fast,
+            (true, true) => self.slow,
+        }
+    }
+}
+
 enum Transport {
     Serial(File),
     Usb(usbfs::UsbBulk),
@@ -314,5 +369,39 @@ mod tests {
         // (1025 * 4 - 100) * 1.8 / 163840 / 1000
         let expected = 4000.0 * 1.8 / 163_840.0 / 1000.0;
         assert!((cal.current(&sample, 3300) - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn range_changes_smoothed() {
+        let mut f = RangeSmoother::default();
+        // steady in a range: as they are
+        assert_eq!(f.apply(4.0, 2), 4.0);
+        assert_eq!(f.apply(5.0, 2), 5.0);
+        // up: three samples replaced by the average
+        let fast = |last: f64, x: f64| last + 0.18 * (x - last);
+        let a = fast(4.0, 5.0);
+        let b = fast(a, 42.7);
+        assert_eq!(f.apply(42.7, 3), b);
+        let c = fast(b, 20.3);
+        assert_eq!(f.apply(20.3, 3), c);
+        let d = fast(c, 11.3);
+        assert_eq!(f.apply(11.3, 3), d);
+        assert!(b < 12.0 && c < 14.0 && d < 14.0, "{b} {c} {d}");
+        assert_eq!(f.apply(7.5, 3), 7.5);
+        // down, the same
+        assert_eq!(f.apply(0.7, 2), fast(fast(d, 7.5), 0.7));
+    }
+
+    #[test]
+    fn highest_range_smoothed() {
+        let mut f = RangeSmoother::default();
+        for _ in 0..3 {
+            f.apply(50.0, 3);
+        }
+        // the two first samples left out, the slower average then
+        assert_eq!(f.apply(455.0, 4), 50.0);
+        assert_eq!(f.apply(133.0, 4), 50.0);
+        assert_eq!(f.apply(93.0, 4), 50.0 + 0.06 * 43.0);
+        assert_eq!(f.apply(85.0, 4), 85.0);
     }
 }

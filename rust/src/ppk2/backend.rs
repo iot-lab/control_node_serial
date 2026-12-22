@@ -20,7 +20,7 @@ use gpiocdev::line::Value;
 
 use super::clock::{SampleClock, WallClock, raw_s};
 use super::command::{self, Command, ConsumptionConfig, EVENT_LINES};
-use super::{Calibration, Mode, Ppk2, Sample};
+use super::{Calibration, Mode, Ppk2, RangeSmoother, Sample};
 use crate::outputs::collector_protocol::{CURRENT, MINMAX, POWER, VOLTAGE};
 use crate::outputs::json::stream_from_name;
 use crate::outputs::{Outputs, SampledMeasure};
@@ -299,6 +299,7 @@ enum Pulses {
 struct Measuring {
     ppk: Ppk2,
     cal: Calibration,
+    smoother: RangeSmoother,
     mv: u16,
     outputs: Outputs,
     clock: SampleClock,
@@ -469,13 +470,15 @@ impl Measuring {
         }
         self.prev_logic = Some(sample.logic);
 
+        let current = self
+            .smoother
+            .apply(self.cal.current(&sample, self.mv), sample.range);
         let Some(avg) = &mut self.averager else {
             return;
         };
         if avg.count == 0 {
             avg.first = index;
         }
-        let current = self.cal.current(&sample, self.mv);
         avg.sum += current;
         avg.min = avg.min.min(current);
         avg.max = avg.max.max(current);
@@ -627,6 +630,7 @@ pub fn run(args: Args) -> Result<(), String> {
     let mut m = Measuring {
         ppk,
         cal,
+        smoother: RangeSmoother::default(),
         mv: args.mv,
         outputs,
         clock: SampleClock::new(),
@@ -841,6 +845,7 @@ mod tests {
                 i: [0.0; 5],
                 ug: [1.0; 5],
             },
+            smoother: RangeSmoother::default(),
             mv: 3000,
             outputs: Outputs::start(false, None, &json, None, 0).unwrap(),
             clock: SampleClock::new(),

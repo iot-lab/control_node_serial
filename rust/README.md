@@ -27,6 +27,11 @@ outputs (OML files, JSON lines files, streaming socket):
   (`CLOCK_MONOTONIC_RAW`), then dated with its wall clock: NTP or PTP may
   step it, or run it up to 10 % off to catch up, without a sample taken
   for lost or repeated.
+  The three samples after a change of the measuring range of the PPK2 are
+  replaced by a moving average, as in the Power Profiler application of
+  Nordic: they read far too high (43 mA for 5.7 mA at the change at 5 mA).
+  Between 5 and 6 mA the PPK2 keeps changing its range and the averages
+  stay some percents too high.
   A measure averaging several samples also carries their min and max
   (`power_min`, `power_max`, `current_min`, `current_max` in the JSON
   lines, not in OML), unless `-m 0` ends the `config_consumption_measure
