@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpiocdev::line::Value;
 
 use super::clock::{SampleClock, split_time};
-use super::command::{self, Command, ConsumptionConfig, EVENT_LINES, SAMPLE_PERIOD_US};
+use super::command::{self, Command, ConsumptionConfig, EVENT_LINES};
 use super::{Calibration, Mode, Ppk2, Sample};
 use crate::outputs::collector_protocol::{CURRENT, MINMAX, POWER, VOLTAGE};
 use crate::outputs::json::stream_from_name;
@@ -394,13 +394,6 @@ impl Measuring {
         avg.sum = 0.0;
         avg.min = f64::INFINITY;
         avg.max = f64::NEG_INFINITY;
-        let samples = u64::from(config.samples);
-        // period of the measures on the clock of the PPK2 as dated; the
-        // nominal one before the first anchor
-        let period_s = match (self.clock.time(first), self.clock.time(first + samples)) {
-            (Some(a), Some(b)) => b - a,
-            _ => samples as f64 * f64::from(SAMPLE_PERIOD_US) * 1e-6,
-        };
         let fields = [
             (config.power, POWER),
             (config.voltage, VOLTAGE),
@@ -414,7 +407,7 @@ impl Measuring {
         self.outputs.sampled(&SampledMeasure {
             sec,
             usec,
-            period_ns: (period_s * 1e9).round().max(0.0) as u64,
+            period_ns: self.clock.measure_period_ns(first, config.samples),
             fields,
             voltage: (f64::from(self.mv) / 1000.0) as f32,
             current: mean as f32,

@@ -26,6 +26,9 @@ const MAX_ARRIVALS: usize = 3000;
 /// The pulse fit is used while its last anchor is younger than this, in
 /// samples (5 s)
 const PULSE_VALID_SAMPLES: f64 = 500_000.0;
+/// Fitted periods further from the nominal one than this are not used: the
+/// PPK2 clock is right within a few ppm
+const MAX_PERIOD_ERROR: f64 = 200e-6;
 /// Pulses further apart than this are not compared, in seconds
 const MAX_PULSE_GAP_S: f64 = 10.0;
 
@@ -146,6 +149,18 @@ impl SampleClock {
         }
         self.arrival_fit.map(|f| f.1)
     }
+
+    /// Time between two measures of `samples` samples, in ns: from the
+    /// slope of the fit, as the difference of two epoch times in f64 is
+    /// only known within 240 ns. The nominal period while the fit is not
+    /// settled (first reads).
+    pub fn measure_period_ns(&self, index: u64, samples: u32) -> u64 {
+        let period = self
+            .period(index)
+            .filter(|p| (p / SAMPLE_PERIOD_S - 1.0).abs() < MAX_PERIOD_ERROR)
+            .unwrap_or(SAMPLE_PERIOD_S);
+        (period * f64::from(samples) * 1e9).round() as u64
+    }
 }
 
 /// Split a time in seconds into (s, us)
@@ -171,6 +186,24 @@ mod tests {
         let (a, b) = fit(&points).unwrap();
         assert!((b - 2.0).abs() < 1e-9);
         assert!((a + b * 1e6 - 1.7e9).abs() < 1e-3);
+    }
+
+    #[test]
+    fn measure_period_from_the_slope() {
+        let mut clock = SampleClock::new();
+        assert_eq!(clock.measure_period_ns(0, 10), 100_000);
+        // 20 ppm slow: 2 ns on 100 us, not visible in epoch times
+        let t0 = 1_797_929_943.0;
+        for k in 0..=20u64 {
+            clock.add_pulse(k * 100_000, t0 + (k * 100_000) as f64 * 10.0002e-6);
+        }
+        assert_eq!(clock.measure_period_ns(2_000_000, 10), 100_002);
+        assert_eq!(clock.measure_period_ns(2_000_000, 1), 10_000);
+        // a wild fit is not used
+        let mut clock = SampleClock::new();
+        clock.add_pulse(0, t0);
+        clock.add_pulse(100_000, t0 + 1.1);
+        assert_eq!(clock.measure_period_ns(100_000, 10), 100_000);
     }
 
     #[test]
