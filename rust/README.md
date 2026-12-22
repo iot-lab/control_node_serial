@@ -1,15 +1,17 @@
 control_node_serial in Rust
 ===========================
 
-The gateway side of the control node, two backends with the same gateway
+The gateway side of the control node: one program,
+`control_node_serial_interface`, two backends with the same gateway
 protocol (stdin commands, answers and messages on stderr) and the same
-outputs (OML files, JSON lines files, streaming socket):
+outputs (OML files, JSON lines files, streaming socket). `--backend`, the
+first argument, chooses the control node; the options of the backend follow:
 
-- `control_node_serial_interface`: the IoT-LAB control node (M3 and A8
+- `--backend iotlab`, the default: the IoT-LAB control node (M3 and A8
   nodes) on its serial port, with the sniffer server on port 30000. Port
   of the C tool of `../src`: same command line, commands and messages; OML
   written in the text encoding of liboml2, without the library.
-- `ppk2_control_node_serial`: a Nordic Power Profiler Kit II as control
+- `--backend ppk2`: a Nordic Power Profiler Kit II as control
   node. Consumption averaged on the gateway from the 100 kS/s samples,
   events of the logic inputs D0 to D6, samples dated by a pulse of the
   gateway on D7 (`--pulse-line`), losses of the USB stream reported.

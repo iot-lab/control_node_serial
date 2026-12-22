@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: CECILL-2.1
 
 //! control_node_serial_interface: commands on stdin, answers and messages
-//! on stderr, control node on the serial port
+//! on stderr, the control node of `--backend`: the IoT-LAB one on its serial
+//! port (here, the default) or a PPK2 (`ppk2::backend`)
 
 use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
@@ -10,12 +11,13 @@ use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use control_node_serial::args::Backend;
 use control_node_serial::commands::{SetTimeRef, parse_cmd};
 use control_node_serial::frame::FrameParser;
 use control_node_serial::measures::Decoder;
 use control_node_serial::outputs::{Outputs, strerror};
 use control_node_serial::sniffer::{SNIFFER_PORT, SnifferServer};
-use control_node_serial::{args, print_error, print_msg, serial};
+use control_node_serial::{args, ppk2, print_error, print_msg, serial};
 
 /// Wait for the outputs at exit, below the 5 s after which the gateway kills
 const EXIT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -107,7 +109,16 @@ fn main() -> ExitCode {
         .first()
         .cloned()
         .unwrap_or_else(|| "control_node_serial_interface".into());
-    let a = match args::parse(&program, &argv[1..]) {
+    match args::split_backend(&program, argv.get(1..).unwrap_or_default()) {
+        Ok((Backend::Iotlab, options)) => iotlab(&program, options),
+        Ok((Backend::Ppk2, options)) => ExitCode::from(ppk2::backend::main(options.to_vec()) as u8),
+        Err(code) => ExitCode::from(code as u8),
+    }
+}
+
+/// The IoT-LAB control node, until its serial port or stdin closes
+fn iotlab(program: &str, options: &[String]) -> ExitCode {
+    let a = match args::parse(program, options) {
         Ok(a) => a,
         Err(code) => return ExitCode::from(code as u8),
     };

@@ -141,8 +141,8 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-pub const USAGE: &str = "usage: ppk2_control_node_serial -t <tty> [-c <oml config>] \
-[-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
+pub const USAGE: &str = "usage: control_node_serial_interface --backend ppk2 -t <tty> \
+[-c <oml config>] [-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
 [--pulse-line <line> [--chip <gpiochip>] | --pps] [-m <host:port> [-n <name>]]";
 
 #[derive(Debug, PartialEq)]

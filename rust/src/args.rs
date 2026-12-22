@@ -9,6 +9,15 @@ use crate::print_error;
 pub const TTY_PATH: &str = "/dev/ttyCN";
 pub const EINVAL: i32 = 22;
 
+/// The control node driven by the program
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// The IoT-LAB control node of the M3 and A8 nodes, on its serial port
+    Iotlab,
+    /// A Nordic Power Profiler Kit II
+    Ppk2,
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
     pub print_measures: bool,
@@ -23,8 +32,10 @@ pub struct Args {
 
 pub fn usage(program: &str) {
     print_error(&format!(
-        "Usage: {program} [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]] [-m host:port [-n node]]\n"
+        "Usage: {program} [--backend iotlab|ppk2] [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]] [-m host:port [-n node]]\n"
     ));
+    print_error("  backend: Control node, first argument. iotlab (default), its options below;\n");
+    print_error("     ppk2, a Nordic PPK2, its options printed when no tty is given.\n");
     print_error("  d: debug mode, print measures\n");
     print_error(&format!("  t: Set tty path. Default {TTY_PATH}\n"));
     print_error("  c: OML config file path.\n");
@@ -49,7 +60,28 @@ fn parse_period(s: &str) -> Option<i64> {
     Some(if t.starts_with('-') { -v } else { v })
 }
 
-/// Arguments after the program name; Err with the exit code after the
+/// The backend of `--backend <iotlab|ppk2>`, the first argument, and the
+/// arguments left: its options. The IoT-LAB control node without it, as the C
+/// tool. Err with the exit code after the error message and the usage
+pub fn split_backend<'a>(
+    program: &str,
+    args: &'a [String],
+) -> Result<(Backend, &'a [String]), i32> {
+    let message = match args {
+        [option, name, options @ ..] if option == "--backend" => match name.as_str() {
+            "iotlab" => return Ok((Backend::Iotlab, options)),
+            "ppk2" => return Ok((Backend::Ppk2, options)),
+            _ => format!("Unknown backend '{name}'\n"),
+        },
+        [option] if option == "--backend" => "Option --backend requires an argument.\n".into(),
+        _ => return Ok((Backend::Iotlab, args)),
+    };
+    print_error(&message);
+    usage(program);
+    Err(EINVAL)
+}
+
+/// Options of the IoT-LAB control node; Err with the exit code after the
 /// error messages and the usage
 pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
     let mut a = Args {
@@ -162,6 +194,27 @@ mod tests {
         let a = p(&["-m", "site:30100", "-nm3-1"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30100"));
         assert_eq!(a.node.as_deref(), Some("m3-1"));
+    }
+
+    #[test]
+    fn backend_before_its_options() {
+        let strings = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let split = |args: &[&str]| {
+            split_backend("cns", &strings(args)).map(|(backend, left)| (backend, left.to_vec()))
+        };
+        // the IoT-LAB control node without it, as the C tool
+        let iotlab = Ok((Backend::Iotlab, strings(&["-t", "/dev/x"])));
+        assert_eq!(split(&["-t", "/dev/x"]), iotlab);
+        assert_eq!(split(&["--backend", "iotlab", "-t", "/dev/x"]), iotlab);
+        assert_eq!(split(&[]), Ok((Backend::Iotlab, vec![])));
+        assert_eq!(
+            split(&["--backend", "ppk2", "-t", "/dev/x", "--pps"]),
+            Ok((Backend::Ppk2, strings(&["-t", "/dev/x", "--pps"])))
+        );
+        assert_eq!(split(&["--backend", "ppk3"]), Err(EINVAL));
+        assert_eq!(split(&["--backend"]), Err(EINVAL));
+        // not among the options of a backend
+        assert_eq!(p(&["-d", "--backend", "ppk2"]), Err(EINVAL));
     }
 
     #[test]

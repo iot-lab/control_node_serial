@@ -10,10 +10,6 @@ publish = false
 name = "control_node_serial_interface"
 path = "src/main.rs"
 
-[[bin]]
-name = "ppk2_control_node_serial"
-path = "src/bin/ppk2_control_node_serial.rs"
-
 [dependencies]
 gpiocdev = "0.8"
 libc = "0.2"
