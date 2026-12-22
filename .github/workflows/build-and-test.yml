@@ -24,3 +24,22 @@ jobs:
           -v $(pwd):/shared                         \
           control-node-serial                       \
           make realclean coverage
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+    - uses: actions/checkout@master
+    - name: Check the format
+      run: cargo fmt --check
+    - name: Lint
+      run: cargo clippy --locked --all-targets -- -D warnings
+    - name: Test
+      run: cargo test --locked
+    - name: Build the static binary of the gateways
+      run: |
+        rustup target add armv7-unknown-linux-musleabihf
+        cargo build --locked --release --target armv7-unknown-linux-musleabihf
