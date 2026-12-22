@@ -2,8 +2,8 @@ Captures of control nodes
 =========================
 
 What a `control_node_serial_interface` read in a session, and what the C
-program gave for it. `tests/parity.rs` gives the same to the Rust program
-and compares.
+program gave for it. `tests/program/parity.rs` gives the same to the Rust
+program and compares.
 
 - `m3-105`, `a8-2`: sessions recorded on the gateways of these two nodes on
   2026-12-18, with the C program: consumption with several values and

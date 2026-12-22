@@ -7,26 +7,17 @@
 //! stream, the messages, the commands sent to the control node. The measures
 //! collector must get the same measures as the files.
 
-use std::ffi::CStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use control_node_serial::outputs::collector_protocol::{
-    CURRENT, POWER, Record, VOLTAGE, read_record, write_record,
-};
+use control_node_serial::outputs::collector_protocol::{CURRENT, POWER, Record, VOLTAGE};
 use control_node_serial::outputs::json;
 
-const STREAMS: [&str; 4] = ["consumption", "radio", "sniffer", "event"];
-/// Longest wait for the program: it is stuck past it
-const TIMEOUT: Duration = Duration::from_secs(30);
+use crate::common::{self, Program, STREAMS};
 
 #[test]
 fn m3_node() {
@@ -47,9 +38,7 @@ fn compare_with_c(name: &str) {
     let capture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/captures")
         .join(name);
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = fs::remove_dir_all(&out);
-    fs::create_dir_all(&out).unwrap();
+    let out = common::output_dir(name);
     let collected = run(&capture, &out);
 
     let expected = |file: &str| fs::read_to_string(capture.join("expected").join(file)).unwrap();
@@ -81,48 +70,26 @@ fn compare_with_c(name: &str) {
 fn run(capture: &Path, out: &Path) -> Vec<Record> {
     let read = |file: &str| fs::read(capture.join(file)).unwrap();
     let options = String::from_utf8(read("options.txt")).unwrap();
-    let (mut terminal, tty_path) = open_terminal();
+    let (mut terminal, tty_path) = common::open_terminal();
     let streaming = TcpListener::bind("127.0.0.1:0").unwrap();
-    let collector = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = |listener: &TcpListener| listener.local_addr().unwrap().to_string();
-    // a socket instead of a pipe, for its timeout
-    let (stderr, program_stderr) = UnixStream::pair().unwrap();
-    stderr.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let oml_config = out.join("oml.xml");
-    fs::write(&oml_config, oml_xml(out)).unwrap();
+    let (collector, records) = common::collector();
+    let mut args = common::file_options(out);
+    args.extend(["-t".into(), tty_path, "-m".into(), collector]);
+    args.extend(["-s".into(), streaming.local_addr().unwrap().to_string()]);
+    args.extend(options.split_whitespace().map(String::from));
 
-    let mut program = Command::new(env!("CARGO_BIN_EXE_control_node_serial_interface"))
-        .args(["-t", &tty_path, "-s", &address(&streaming)])
-        .args(["-m", &address(&collector), "-n", "node"])
-        .arg("-c")
-        .arg(oml_config)
-        .args(STREAMS.map(|s| format!("-j{s}={}/{s}.jsonl", out.display())))
-        .args(options.split_whitespace())
-        .stdin(Stdio::piped())
-        .stderr(OwnedFd::from(program_stderr))
-        .spawn()
-        .unwrap();
-    let (tx, records) = mpsc::channel();
-    thread::spawn(move || tx.send(collect(&collector)));
-
-    let mut stdin = program.stdin.take().unwrap();
-    let mut stderr = BufReader::new(stderr);
-    let mut messages = String::new();
-    read_until(&mut stderr, &mut messages, "cn_serial_ready");
-    stdin.write_all(&read("commands.txt")).unwrap();
-    let last_command = "cn_serial_error: Invalid command: 'last command'";
-    read_until(&mut stderr, &mut messages, last_command);
+    let mut program = Program::start(args);
+    program.wait_for("cn_serial_ready");
+    program.send(read("commands.txt"));
+    program.wait_for("cn_serial_error: Invalid command: 'last command'");
     let mut serial = terminal.try_clone().unwrap();
     let bytes = read("control_node.bin");
     let sender = thread::spawn(move || serial.write_all(&bytes));
-    read_until(&mut stderr, &mut messages, "stop ACK");
+    program.wait_for("stop ACK");
     sender.join().unwrap().unwrap();
-
-    // the program ends with its stdin
-    drop(stdin);
-    stderr.read_to_string(&mut messages).unwrap();
-    assert!(program.wait().unwrap().success(), "{messages}");
-    fs::write(out.join("stderr.txt"), messages).unwrap();
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
+    fs::write(out.join("stderr.txt"), &program.messages).unwrap();
 
     // what it wrote is still in the terminal, then a read fails: closed
     let mut sent = Vec::new();
@@ -136,75 +103,28 @@ fn run(capture: &Path, out: &Path) -> Vec<Record> {
     stream.read_to_string(&mut lines).unwrap();
     fs::write(out.join("stream.jsonl"), lines).unwrap();
 
-    records
-        .recv_timeout(TIMEOUT)
-        .expect("no session at the collector")
+    common::session(&records)
 }
 
-/// A pseudo terminal: our side, and the path of the serial port of the program
-fn open_terminal() -> (File, String) {
-    let ours = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/ptmx")
-        .unwrap();
-    let fd = ours.as_raw_fd();
-    let mut path = [0; 64];
-    // SAFETY: open terminal, buffer and its length
-    let ready = unsafe {
-        libc::grantpt(fd) == 0
-            && libc::unlockpt(fd) == 0
-            && libc::ptsname_r(fd, path.as_mut_ptr(), path.len()) == 0
-    };
-    assert!(ready, "pseudo terminal");
-    // SAFETY: ptsname_r ended the path with a NUL
-    let path = unsafe { CStr::from_ptr(path.as_ptr()) };
-    (ours, path.to_str().unwrap().to_string())
-}
-
-fn oml_xml(out: &Path) -> String {
-    let collects = STREAMS.map(|s| {
-        format!(
-            "<collect url='file:{}/{s}.oml' encoding='text'>\
-             <stream name='{s}' mp='{s}' samples='1' /></collect>",
-            out.display()
-        )
-    });
-    format!("<omlc id='node' exp_id='1'>{}</omlc>", collects.concat())
-}
-
-/// Read the messages up to `last`, a whole line
-fn read_until(stderr: &mut impl BufRead, messages: &mut String, last: &str) {
-    loop {
-        let start = messages.len();
-        match stderr.read_line(messages) {
-            Ok(n) if n > 0 => {
-                if messages[start..].trim_end() == last {
-                    return;
-                }
-            }
-            other => panic!("no '{last}' ({other:?}) after:\n{messages}"),
-        }
+/// The collector gets the last measures of a block even when no other comes
+#[test]
+fn last_measures_sent_in_time() {
+    let captures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/captures/m3-105");
+    let expected = fs::read_to_string(captures.join("expected/consumption.jsonl")).unwrap();
+    let (mut terminal, tty_path) = common::open_terminal();
+    let (collector, records) = common::collector();
+    let mut program = Program::start(["-t", &tty_path, "-m", &collector]);
+    program.wait_for("cn_serial_ready");
+    let bytes = fs::read(captures.join("control_node.bin")).unwrap();
+    terminal.write_all(&bytes).unwrap();
+    // the session goes on
+    let mut received = Vec::new();
+    while json_lines(&received, "consumption") != expected {
+        let record = records.recv_timeout(Duration::from_secs(5));
+        received.push(record.expect("measures not sent"));
     }
-}
-
-/// A measures collector: the records of one session, all of them accepted
-fn collect(listener: &TcpListener) -> Vec<Record> {
-    let (mut gateway, _) = listener.accept().unwrap();
-    let mut buf = Vec::new();
-    let hello = read_record(&mut gateway, &mut buf).unwrap();
-    assert!(matches!(hello, Some(Record::Hello { .. })), "{hello:?}");
-    write_record(&mut gateway, &Record::Welcome(0)).unwrap();
-    let mut records = Vec::new();
-    loop {
-        match read_record(&mut gateway, &mut buf).unwrap() {
-            Some(Record::End) => break,
-            Some(record) => records.push(record),
-            None => panic!("closed without an end record"),
-        }
-    }
-    write_record(&mut gateway, &Record::End).unwrap();
-    records
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
 }
 
 /// The measures of a stream in the records, as in its JSON lines file
