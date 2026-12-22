@@ -228,8 +228,7 @@ fn error(msg: &str) {
     print_error(&format!("{msg}\n"));
 }
 
-/// Set the pulse line at each second of the gateway clock, 100 ms high;
-/// the raw time of each rising edge goes to `pulses`
+/// Drive the pulse line, until the end of the process
 fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<f64>>>) {
     let req = match gpiocdev::Request::builder()
         .on_chip(&chip)
@@ -245,23 +244,31 @@ fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<f64>>>) {
         }
     };
     while !STOP.load(Ordering::Relaxed) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        thread::sleep(Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into()));
-        let before = raw_s();
-        let _ = req.set_lone_value(Value::Active);
-        let after = raw_s();
-        {
-            let mut queue = pulses.lock().unwrap();
-            queue.push_back((before + after) / 2.0);
-            while queue.front().is_some_and(|t| *t < after - PULSE_KEEP_S) {
-                queue.pop_front();
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-        let _ = req.set_lone_value(Value::Inactive);
+        pulse(&pulses, |value| {
+            let _ = req.set_lone_value(value);
+        });
     }
+}
+
+/// `set` the line at the next second of the gateway clock, 100 ms high; the
+/// raw time of the rising edge goes to `pulses`
+fn pulse(pulses: &Mutex<VecDeque<f64>>, mut set: impl FnMut(Value)) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    thread::sleep(Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into()));
+    let before = raw_s();
+    set(Value::Active);
+    let after = raw_s();
+    {
+        let mut queue = pulses.lock().unwrap();
+        queue.push_back((before + after) / 2.0);
+        while queue.front().is_some_and(|t| *t < after - PULSE_KEEP_S) {
+            queue.pop_front();
+        }
+    }
+    thread::sleep(Duration::from_millis(100));
+    set(Value::Inactive);
 }
 
 /// Commands read on stdin, parsed; the end of stdin stops the process
@@ -390,36 +397,35 @@ impl Measuring {
         self.clock.time(index).unwrap_or_else(raw_s)
     }
 
-    /// Follow the wall clock: the next samples are dated with it
-    fn check_wall_clock(&mut self) {
-        if let Some(step) = self.wall.update() {
-            error(&format!(
-                "clock of the gateway stepped by {step:.6} s, dates of the measures too"
-            ));
-        }
+    /// Follow the wall clock: the next samples are dated with it. What to
+    /// tell of a step
+    fn check_wall_clock(&mut self) -> Option<String> {
+        self.wall.update().map(|step| {
+            format!("clock of the gateway stepped by {step:.6} s, dates of the measures too")
+        })
     }
 
-    /// Pulses expected on D7 and not seen, or seen again
-    fn check_pulses(&mut self) {
+    /// What to tell of the pulses expected on D7 and not seen, or seen again
+    fn check_pulses(&mut self) -> Option<String> {
         if self.pulses.is_none() || !self.powered {
-            return;
+            return None;
         }
         let missing = self.last_pulse.elapsed() >= NO_PULSE_TIMEOUT;
         if missing == self.pulses_missing {
-            return;
+            return None;
         }
         self.pulses_missing = missing;
-        match (missing, self.pps_offset) {
-            (false, _) => error("D7: pulses again"),
+        Some(match (missing, self.pps_offset) {
+            (false, _) => "D7: pulses again".into(),
             (true, None) => {
-                error("D7: no pulse for 10 s, samples dated by the USB reads, some ms late");
+                "D7: no pulse for 10 s, samples dated by the USB reads, some ms late".into()
             }
-            (true, Some(offset)) => error(&format!(
+            (true, Some(offset)) => format!(
                 "D7: pulses {:.0} ms off the seconds of the clock of the gateway (PTP not \
                  locked?), not used, samples dated by the USB reads, some ms late",
                 offset * 1e3
-            )),
-        }
+            ),
+        })
     }
 
     /// The samples of `data`, the bytes used returned: the last one may be
@@ -704,13 +710,17 @@ pub fn run(args: Args) -> Result<(), String> {
         }
         last_data = Instant::now();
         let arrival = raw_s();
-        m.check_wall_clock();
+        if let Some(message) = m.check_wall_clock() {
+            error(&message);
+        }
         pending.extend_from_slice(&buf[..n]);
         m.clock
             .add_arrival(m.index + (pending.len() / 4) as u64, arrival);
         let used = m.samples(&pending);
         pending.drain(..used);
-        m.check_pulses();
+        if let Some(message) = m.check_pulses() {
+            error(&message);
+        }
         m.outputs.tick();
         if last_loss_report.elapsed() >= LOSS_REPORT_PERIOD {
             m.report_losses();
@@ -848,6 +858,11 @@ mod tests {
         assert_eq!(f.edge(101_000, true), None);
         assert_eq!(f.edge(111_000, false), Some(101_000));
         assert_eq!(f.ignored, 2);
+        // the low samples before a rise lost: the last rise counts
+        assert_eq!(f.edge(150_000, true), None);
+        assert_eq!(f.edge(201_000, true), None);
+        assert_eq!(f.edge(211_000, false), Some(201_000));
+        assert_eq!(f.ignored, 3);
     }
 
     /// A PPK2 that sends 1 mA a unit of ADC, its outputs in `path`
@@ -1075,5 +1090,129 @@ mod tests {
         assert_eq!(m.lost, 0);
         assert!((m.time(560_000) - (t0 + 5.6)).abs() < 1e-5);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Edges of D7 at `t0` + 1 s, then each second, 100 ms high, and the queue
+    /// of the thread that drives them
+    fn pulse_line(t0: f64, count: u64) -> (Vec<(u64, u64)>, Pulses) {
+        let edges = (1..=count).map(|k| (k * 100_000, k * 100_000 + 10_000));
+        let times = (1..=count).map(|k| t0 + k as f64).collect();
+        (edges.collect(), Pulses::Line(Arc::new(Mutex::new(times))))
+    }
+
+    #[test]
+    fn dated_by_its_own_pulses() {
+        let path = temp("line");
+        let t0 = 100.0;
+        let (high, pulses) = pulse_line(t0, 8);
+        let mut m = measuring(Some(pulses), &path);
+        feed(&mut m, t0, 0, 250_000, &high);
+        assert!((m.time(250_000) - (t0 + 2.5)).abs() < 6e-6);
+        // a transfer of 512 samples received twice, not seen by their
+        // counter: told, the dates restart from the next pulse
+        let twice: Vec<u8> = (249_488..250_000).flat_map(|n| word(n, 5, false)).collect();
+        assert_eq!(m.samples(&twice), twice.len());
+        feed(&mut m, t0, 250_000, 450_000, &high);
+        assert_eq!((m.unreported_repeated, m.unreported_missing), (512, 0));
+        assert_eq!(m.index, 450_512);
+        assert!((m.time(450_512) - (t0 + 4.5)).abs() < 6e-6);
+        assert_eq!(m.lost, 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn misplaced_pulse_moves_no_sample() {
+        let path = temp("misplaced");
+        let t0 = 100.0;
+        let (mut high, pulses) = pulse_line(t0, 6);
+        // the third rise 1 ms early: 100 samples, no multiple of the 64 that
+        // their counter misses
+        high[2].0 -= 100;
+        let mut m = measuring(Some(pulses), &path);
+        feed(&mut m, t0, 0, 350_000, &high);
+        assert_eq!((m.unreported_mismatches, m.unreported_missing), (1, 0));
+        // the dates are right again after the next ones
+        feed(&mut m, t0, 350_000, 650_000, &high);
+        assert!((m.time(650_000) - (t0 + 6.5)).abs() < 6e-6);
+        assert_eq!((m.index, m.lost), (650_000, 0));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn missing_pulses_told_once() {
+        let path = temp("missing");
+        let mut m = measuring(Some(Pulses::Pps), &path);
+        assert_eq!(m.check_pulses(), None);
+        let before = Instant::now() - NO_PULSE_TIMEOUT;
+        m.last_pulse = before;
+        // off: D7 may be supplied by the node
+        m.powered = false;
+        assert_eq!(m.check_pulses(), None);
+        m.powered = true;
+        let message = m.check_pulses().unwrap();
+        assert!(message.contains("no pulse for 10 s"), "{message}");
+        assert_eq!(m.check_pulses(), None);
+        m.last_pulse = Instant::now();
+        assert_eq!(m.check_pulses().unwrap(), "D7: pulses again");
+        assert_eq!(m.check_pulses(), None);
+        // seen, but not at the seconds of the clock
+        m.last_pulse = before;
+        m.pps_offset = Some(0.2);
+        let message = m.check_pulses().unwrap();
+        assert!(message.contains("200 ms off the seconds"), "{message}");
+        // no pulses expected
+        let mut m = measuring(None, &path);
+        m.last_pulse = before;
+        assert_eq!(m.check_pulses(), None);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn step_of_the_wall_clock_told() {
+        let path = temp("step");
+        let mut m = measuring(None, &path);
+        // 2 s late on the wall clock, as after a step
+        m.wall.set(-2.0, 1.0, raw_s());
+        // a reading that took too long is not used: read again
+        let message = (0..1000).find_map(|_| m.check_wall_clock()).unwrap();
+        assert!(message.contains("stepped by 2.0"), "{message}");
+        assert_eq!(m.check_wall_clock(), None);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let (s, us) = m.wall.date(raw_s());
+        let date = f64::from(s) + f64::from(us) * 1e-6;
+        assert!((date - now.as_secs_f64()).abs() < 0.01);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn node_not_powered_by_a_lost_ppk2() {
+        let path = temp("lost");
+        let mut m = measuring(None, &path);
+        m.powered = false;
+        // its port is open for reading only: the write fails
+        assert!(m.apply(Command::Power(true)).is_err());
+        assert!(!m.powered);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pulse_at_the_next_second() {
+        let start = raw_s();
+        let pulses = Mutex::new(VecDeque::from([start - 10.0, start - 2.0]));
+        let mut set = Vec::new();
+        pulse(&pulses, |value| {
+            set.push((value, raw_s(), SystemTime::now()))
+        });
+        let [(Value::Active, rise, date), (Value::Inactive, fall, _)] = set[..] else {
+            panic!("{set:?}");
+        };
+        let late = date.duration_since(UNIX_EPOCH).unwrap().subsec_millis();
+        assert!(late < 500, "{late} ms after the second");
+        assert!((0.1..0.6).contains(&(fall - rise)), "{} s", fall - rise);
+        // the old one forgotten, this one dated
+        let pulses = pulses.into_inner().unwrap();
+        assert_eq!(pulses.len(), 2);
+        assert_eq!(pulses[0], start - 2.0);
+        assert!((pulses[1] - rise).abs() < 0.05);
     }
 }

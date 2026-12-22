@@ -63,12 +63,20 @@ Differences with the C code:
 - a sniffed packet shorter than its checksum is refused with an error
   message, the C code gave it a length of 4294967294
 
-`cargo test` compares the program with the C one (`tests/parity.rs`): the
-bytes read from an M3 and an A8 control node are given to it through a
-pseudo terminal, its files, stream, messages and commands must be the ones
-of the C program (`tests/captures/README.md`). To compare the two on a
-longer capture (strace of the C tool on a gateway), run the harness with
-each of them, in the image of `../Dockerfile` for the C one (liboml2):
+Besides the unit tests, `cargo test` runs the whole program as the gateway
+does, the control node replaced by a pseudo terminal (`tests/program/`):
+
+- `parity.rs`: compared with the C program on the bytes read from an M3 and
+  an A8 control node. Its files, stream, messages and commands must be the
+  ones of the C program (`tests/captures/README.md`)
+- `ppk2.rs`: a simulated PPK2, that answers the commands and sends its samples
+  in real time: values, events, dates, losses. Only the pulse line of the
+  gateway (`--pulse-line`) needs a real one
+- `exits.rs`: signals, serial port missing or gone, messages not read
+
+To compare the C and Rust programs on a longer capture (strace of the C tool
+on a gateway), run the harness with each of them, in the image of
+`../Dockerfile` for the C one (liboml2):
 
     python3 tools/parity_harness.py <binary> <capture dir> <out dir>
 
