@@ -18,7 +18,7 @@
 //! | 5 loss | samples u64 |
 //! | 6 end | (none): the collector flushes, closes the files, answers one byte 6 |
 //! | 7 sniffer | sec u32, usec u32, channel u8, rssi i8, lqi u8, crc ok u8 (0, 1), length u8 |
-//! | 8 sampled consumption | base sec u32, base usec u32, period ns u64, fields u8 (1 power, 2 voltage, 4 current, 8 min and max), voltage f32, count u16, then count current f32, and with the bit 8 count min f32 and count max f32, each array byte shuffled |
+//! | 8 sampled consumption | base sec u32, base usec u32, period ns u64, fields u8 (1 power, 2 voltage, 4 current, 8 min and max), voltage f32, count u16, then count current f32, and with the bit 8 count min f32 and count max f32 |
 //!
 //! The sniffer records carry what the sniffer JSON lines file holds, one
 //! a packet; the packets themselves stay on the sniffer server of the
@@ -32,10 +32,8 @@
 //! the same for the block (the supply setpoint), the current is the only
 //! value sent a measure: power and voltage are computed by the reader for
 //! the fields asked. Min and max are those of the current samples
-//! averaged into a measure. Each f32 array is byte shuffled (the first
-//! bytes of all values, then the second bytes...): 4 bytes a measure,
-//! about 2.5 once compressed with zstd, against 9.5 for a type 2 block
-//! with the three values.
+//! averaged into a measure. The arrays follow each other, each one plain
+//! f32: 4 bytes a measure, 12 with the min and max.
 //!
 //! The token of the hello is the one the site manager gave the gateway
 //! and the collector for the experiment of the node (empty on a bench).
@@ -128,23 +126,10 @@ fn pick(fields: u8, values: [f64; 3]) -> [f64; 3] {
     out
 }
 
-fn put_shuffled(out: &mut Vec<u8>, values: &[f32]) {
-    for byte in 0..4 {
-        out.extend(values.iter().map(|v| v.to_le_bytes()[byte]));
+fn put_f32s(out: &mut Vec<u8>, values: &[f32]) {
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
     }
-}
-
-fn unshuffle(bytes: &[u8], count: usize) -> Vec<f32> {
-    (0..count)
-        .map(|i| {
-            f32::from_le_bytes([
-                bytes[i],
-                bytes[count + i],
-                bytes[2 * count + i],
-                bytes[3 * count + i],
-            ])
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,10 +213,10 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             out.push(b.fields);
             out.extend_from_slice(&b.voltage.to_le_bytes());
             out.extend_from_slice(&(b.current.len() as u16).to_le_bytes());
-            put_shuffled(out, &b.current);
+            put_f32s(out, &b.current);
             if b.fields & MINMAX != 0 {
-                put_shuffled(out, &b.min);
-                put_shuffled(out, &b.max);
+                put_f32s(out, &b.min);
+                put_f32s(out, &b.max);
             }
             SAMPLED
         }
@@ -320,6 +305,10 @@ impl Payload<'_> {
     fn f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
+    fn f32s(&mut self, count: usize) -> io::Result<Vec<f32>> {
+        let (values, _) = self.take(4 * count)?.as_chunks::<4>();
+        Ok(values.iter().map(|b| f32::from_le_bytes(*b)).collect())
+    }
     fn string(&mut self) -> io::Result<String> {
         let n = self.u8()? as usize;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
@@ -367,12 +356,9 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
             let (sec, usec, period_ns) = (p.u32()?, p.u32()?, p.u64()?);
             let (fields, voltage) = (p.u8()?, p.f32()?);
             let count = p.u16()? as usize;
-            let current = unshuffle(p.take(4 * count)?, count);
+            let current = p.f32s(count)?;
             let (min, max) = if fields & MINMAX != 0 {
-                (
-                    unshuffle(p.take(4 * count)?, count),
-                    unshuffle(p.take(4 * count)?, count),
-                )
+                (p.f32s(count)?, p.f32s(count)?)
             } else {
                 (Vec::new(), Vec::new())
             };
@@ -528,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn sampled_layout_shuffled() {
+    fn sampled_layout() {
         let mut out = Vec::new();
         let mut b = sampled(CURRENT);
         b.current = vec![
@@ -538,7 +524,7 @@ mod tests {
         encode(&Record::Sampled(b), &mut out);
         assert_eq!(out[0], SAMPLED);
         assert_eq!(out.len(), 5 + 23 + 8);
-        assert_eq!(&out[5 + 23..], &[1, 5, 2, 6, 3, 7, 4, 8]);
+        assert_eq!(&out[5 + 23..], &[1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
