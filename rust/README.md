@@ -22,8 +22,11 @@ outputs (OML files, JSON lines files, streaming socket):
   second. Its pulses must be high for 20 ms at least. The edges seen in
   the 0.3 s after a power on of the DUT are not taken: D7 may go through a
   level shifter it supplies. Without pulses for 10 s, an error line tells
-  that the samples are dated by the USB reads. A step of the clock of the
-  gateway changes the next dates at once, not the fit.
+  that the samples are dated by the USB reads.
+  The samples are counted and fitted against the crystal of the gateway
+  (`CLOCK_MONOTONIC_RAW`), then dated with its wall clock: NTP or PTP may
+  step it, or run it up to 10 % off to catch up, without a sample taken
+  for lost or repeated.
   A measure averaging several samples also carries their min and max
   (`power_min`, `power_max`, `current_min`, `current_max` in the JSON
   lines, not in OML), unless `-m 0` ends the `config_consumption_measure
