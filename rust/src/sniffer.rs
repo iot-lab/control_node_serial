@@ -124,8 +124,13 @@ mod tests {
 
     #[test]
     fn one_client_at_a_time() {
-        let port = 30000 + (std::process::id() % 20000) as u16;
-        let server = SnifferServer::start(port).expect("port in use");
+        // a port of this process, below 32768: the outgoing connections of
+        // the machine have the ones above
+        let first = (std::process::id() % 1000) as u16;
+        let (port, server) = (0..1000)
+            .map(|n| 31000 + (first + n) % 1000)
+            .find_map(|port| Some((port, SnifferServer::start(port)?)))
+            .expect("no free port");
         let mut c1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         // wait for the server to take the client
         for _ in 0..100 {
