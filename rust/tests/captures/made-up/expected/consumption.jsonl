@@ -1,0 +1,5 @@
+{"timestamp_s":1800000000,"timestamp_us":999999,"voltage":3.25}
+{"timestamp_s":1800000001,"timestamp_us":0,"voltage":3.29999995}
+{"timestamp_s":1800000002,"timestamp_us":500001,"voltage":1.00000001e-07}
+{"timestamp_s":1800000000,"timestamp_us":0,"power":1.5,"current":0.449999988}
+{"timestamp_s":1800000000,"timestamp_us":1,"current":12345.6777}

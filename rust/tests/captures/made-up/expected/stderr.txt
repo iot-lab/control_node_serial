@@ -1,0 +1,41 @@
+cn_serial_ready
+cn_serial_error: Invalid command: 'stop dc_charge'
+cn_serial_error: Invalid command: 'config_gpio start gpio3'
+cn_serial_error: Invalid command: 'config_consumption_measure start 3.3V p 1 v 0 c 1 -p 100 -a 4'
+cn_serial_error: Invalid command: 'config_radio_measure 10 50 1'
+cn_serial_error: Invalid command: 'last command'
+config_gpio ACK
+start NACK
+error -5
+cn_serial_error: invalid answer: 11 33
+cn_serial_error: Error in decode packet: ret -3: len 2 - 0x11 0x33
+cn_serial_error: invalid answer: 99 0A
+cn_serial_error: Error in decode packet: ret -3: len 2 - 0x99 0x0A
+cn_serial_error: Error in decode packet: ret -1: len 3 - 0x11 0x0A
+config_ack config_radio_stop
+config_ack config_radio_measure
+cn_serial_error: Unkown ACK frame 0x55
+cn_serial_error: Invalid consumption pkt len: 14 != expected 10
+config_ack config_consumption_measure
+measures_debug: consumption_measure 1800000000.999999 nan 3.250000 nan
+measures_debug: consumption_measure 1800000001.000000 nan 3.300000 nan
+measures_debug: consumption_measure 1800000002.500001 nan 0.000000 nan
+cn_serial_error: Invalid consumption pkt len: 18 != expected 14
+config_ack config_consumption_measure
+measures_debug: consumption_measure 1800000000.000000 1.500000 nan 0.450000
+measures_debug: consumption_measure 1800000000.000001 nan nan 12345.677734
+measures_debug: radio_measure 1800000001.999999 11 -91
+measures_debug: radio_measure 1800000002.000000 26 5
+cn_serial_error: Invalid radio pkt len: 12 != expected 18
+measures_debug: event 1800000000.000500 1 pps
+measures_debug: event 1800000000.000037 1 gpio0
+measures_debug: event 1800000001.000037 0 gpio0
+measures_debug: event 1800000001.000900 7 gpio12
+cn_serial_error: Invalid event pkt len: 18 != expected 30
+measures_debug: sniffer 1800000000.500000 15 -71 200 crc_ok 3
+cn_serial_error: Invalid sniff pkt len: 35 != 36(payload)
+cn_serial_error: Invalid sniff pkt len: 5 < 33(len)
+cn_serial_error: Error in decode packet: ret -1: len 2 - 0xF5 0x01
+cn_serial_error: Error in decode packet: ret -1: len 0 - 0xF5 0x01
+cn_serial_error: Error in decode packet: ret -1: len 1 - 0x20 0x01
+stop ACK

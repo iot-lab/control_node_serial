@@ -1,0 +1,12 @@
+protocol: 5
+domain: 1
+start-time: 1797953692
+sender-id: node
+app-name: control_node_measures
+schema: 0 _experiment_metadata subject:string key:string value:string 
+schema: 3 control_node_measures_sniffer timestamp_s:uint32 timestamp_us:uint32 channel:uint32 rssi:int32 lqi:uint32 crc_ok:bool length:uint32 
+content: text
+
+2.329489	3	1	1797633962	383158	26	-41	255	T	24
+2.329501	3	2	1797633988	518617	26	-41	255	T	24
+2.329616	3	3	1797633988	619314	26	-41	255	T	24

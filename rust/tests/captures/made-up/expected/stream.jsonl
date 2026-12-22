@@ -1,0 +1,11 @@
+{"stream":"consumption","time":"1800000000.999999","voltage":3.25}
+{"stream":"consumption","time":"1800000001.000000","voltage":3.29999995}
+{"stream":"consumption","time":"1800000002.500001","voltage":1.00000001e-07}
+{"stream":"consumption","time":"1800000000.000000","power":1.5,"current":0.449999988}
+{"stream":"consumption","time":"1800000000.000001","current":12345.6777}
+{"stream":"radio","time":"1800000001.999999","channel":11,"rssi":-91}
+{"stream":"radio","time":"1800000002.000000","channel":26,"rssi":5}
+{"stream":"event","time":"1800000000.000500","value":1,"name":"pps"}
+{"stream":"event","time":"1800000000.000037","value":1,"name":"gpio0"}
+{"stream":"event","time":"1800000001.000037","value":0,"name":"gpio0"}
+{"stream":"event","time":"1800000001.000900","value":7,"name":"gpio12"}

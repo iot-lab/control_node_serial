@@ -1,0 +1,4 @@
+{"timestamp_s":1800000000,"timestamp_us":500,"value":1,"name":"pps"}
+{"timestamp_s":1800000000,"timestamp_us":37,"value":1,"name":"gpio0"}
+{"timestamp_s":1800000001,"timestamp_us":37,"value":0,"name":"gpio0"}
+{"timestamp_s":1800000001,"timestamp_us":900,"value":7,"name":"gpio12"}

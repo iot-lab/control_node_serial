@@ -1,0 +1,11 @@
+protocol: 5
+domain: 1
+start-time: 1797953695
+sender-id: node
+app-name: control_node_measures
+schema: 0 _experiment_metadata subject:string key:string value:string 
+schema: 2 control_node_measures_radio timestamp_s:uint32 timestamp_us:uint32 channel:uint32 rssi:int32 
+content: text
+
+2.687343	2	1	1800000001	999999	11	-91
+2.687358	2	2	1800000002	0	26	5

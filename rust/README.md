@@ -56,19 +56,25 @@ Differences with the C code:
   byte after it (the frame length counted its type byte)
 - the OML configuration accepts `file:` URLs and the text encoding only,
   the ones the gateway writes
+- liboml2 replaces the last character of a few values by a NUL byte, and may
+  lose rows (`tests/captures/README.md`): not the Rust code
+- a stream without measures leaves no OML file, liboml2 leaves an empty one
+  (the gateway removes it)
+- a sniffed packet shorter than its checksum is refused with an error
+  message, the C code gave it a length of 4294967294
 
-Parity check with a capture of the bytes read from the control node
-(strace of the C tool on a gateway):
+`cargo test` compares the program with the C one (`tests/parity.rs`): the
+bytes read from an M3 and an A8 control node are given to it through a
+pseudo terminal, its files, stream, messages and commands must be the ones
+of the C program (`tests/captures/README.md`). To compare the two on a
+longer capture (strace of the C tool on a gateway), run the harness with
+each of them, in the image of `../Dockerfile` for the C one (liboml2):
+
+    python3 tools/parity_harness.py <binary> <capture dir> <out dir>
+
+A capture through the decoder alone:
 
     cargo run --release --example replay -- <tty bytes> -c <oml.xml> [-j stream=path]...
-
-Parity of the JSON lines files, the streaming socket and OML with the C
-tool: `tools/parity_harness.py` feeds the same bytes to a binary through a
-pty (all streams, a TCP listener, OML with `OML=1`); run it for the C and
-the Rust binary in the image of `../Dockerfile` (liboml2) and compare the
-outputs. `tools/event_frames.py` appends event frames to a capture.
-
-    python3 tools/parity_harness.py <binary> <tty bytes> <out dir> [period_ms]
 
 PPK2 bench (sample rate, losses, dating), on a gateway with a PPK2:
 

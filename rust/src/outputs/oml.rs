@@ -162,8 +162,9 @@ struct Stream {
     seqno: u32,
 }
 
-/// A file is created, header included, at its first measure (as liboml2:
-/// a stream without measures leaves no file)
+/// A file is created, header included, at its first measure. A stream
+/// without measures leaves no file; liboml2 leaves an empty one, that the
+/// gateway removes
 struct Writer {
     path: String,
     header: String,
@@ -439,7 +440,7 @@ mod tests {
                 .unwrap()
                 .ends_with("\t4\t1\t5\t6\t1\tgpio1")
         );
-        // no radio measure: no file, as liboml2
+        // no radio measure: no file
         assert!(!dir.join("radio.oml").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

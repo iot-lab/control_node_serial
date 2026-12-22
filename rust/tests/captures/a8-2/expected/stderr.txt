@@ -1,0 +1,53 @@
+cn_serial_ready
+cn_serial_error: Invalid command: 'last command'
+start ACK
+green_led_blink ACK
+set_time ACK
+config_ack set_time 1.000430
+set_node_id ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+cn_serial_error: Error in decode packet: ret -1: len 7 - 0x3F 0x76
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+cn_serial_error: Error in decode packet: ret -1: len 254 - 0x00 0xFC
+cn_serial_error: Error in decode packet: ret -1: len 254 - 0x3F 0x57
+cn_serial_error: Error in decode packet: ret -1: len 8 - 0x00 0xA3
+cn_serial_error: Error in decode packet: ret -1: len 7 - 0x3F 0x80
+cn_serial_error: Invalid consumption pkt len: 254 != expected 6
+cn_serial_error: Error in decode packet: ret -1: len 11 - 0x00 0xA4
+cn_serial_error: Error in decode packet: ret -1: len 7 - 0x3F 0x47
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_measure ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_sniffer ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_measure ACK
+cn_serial_error: Error in decode packet: ret -1: len 8 - 0x3F 0x10
+cn_serial_error: Error in decode packet: ret -1: len 8 - 0x3F 0x85
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+green_led_on ACK
+stop ACK

@@ -1,0 +1,51 @@
+cn_serial_ready
+cn_serial_error: Invalid command: 'last command'
+start ACK
+green_led_blink ACK
+set_time ACK
+config_ack set_time 1.000319
+set_node_id ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+cn_serial_error: Error in decode packet: ret -1: len 24 - 0x3D 0x98
+start ACK
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_measure ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_sniffer ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_measure ACK
+start ACK
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+config_consumption_measure ACK
+config_ack config_consumption_measure
+config_radio_stop ACK
+start ACK
+green_led_on ACK
+stop ACK

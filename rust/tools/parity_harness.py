@@ -1,45 +1,118 @@
-"""Feed captured control node bytes to a control_node_serial_interface
-through a pty, with every JSONL stream and the streaming socket.
-Usage: harness.py binary tty_bytes out_dir [period_ms]
-EXTRA_ARGS: more options of the binary"""
-import os, pty, socket, subprocess, sys, threading, time
+"""Run a control_node_serial_interface on the bytes of a control node, given
+through a pseudo terminal, with all its outputs. The C program wrote the
+expected files of tests/captures this way; also to compare the two programs
+on a longer capture.
+Usage: parity_harness.py binary capture_dir out_dir
+capture_dir: control_node.bin, commands.txt and options.txt, described in
+tests/captures/README.md"""
+import os
+import pty
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
 
-binary, tty_bytes, out, period = sys.argv[1], sys.argv[2], sys.argv[3], (sys.argv[4:] or [None])[0]
-os.makedirs(out, exist_ok=True)
-srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(1)
-port = srv.getsockname()[1]
-received = bytearray()
-def accept():
-    c, _ = srv.accept()
-    while True:
-        d = c.recv(65536)
-        if not d:
-            break
-        received.extend(d)
-threading.Thread(target=accept, daemon=True).start()
+STREAMS = ("consumption", "radio", "sniffer", "event")
+# Wait for the program to be at its next step
+STEP_S = 1
 
-master, slave = pty.openpty()
-args = [binary, "-t", os.ttyname(slave), "-s", f"127.0.0.1:{port}"]
-for s in ("consumption", "radio", "event", "sniffer"):
-    args += ["-j", f"{s}={out}/{s}.jsonl"]
-if period:
-    args += ["-p", period]
-if os.environ.get("OML"):
-    xml = f"{out}/oml.xml"
-    open(xml, "w").write(f"<omlc id='m3_105' exp_id='1'>" + "".join(
-        f"<collect url='file:{out}/{s}.oml' encoding='text'><stream name='{s}' mp='{s}' samples='1' /></collect>"
-        for s in ("consumption", "radio", "event", "sniffer")) + "</omlc>")
-    args += ["-c", xml]
-args += os.environ.get("EXTRA_ARGS", "").split()  # e.g. "-m host:port -n node"
-p = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=open(f"{out}/stderr", "wb"))
-time.sleep(1.5)  # connected to the socket (reconnect period 1 s)
-data = open(tty_bytes, "rb").read()
-for i in range(0, len(data), 2048):
-    os.write(master, data[i:i + 2048])
-    time.sleep(0.002)
-time.sleep(1)
-p.stdin.close()
-p.wait(timeout=10)
-time.sleep(0.5)
-open(f"{out}/stream", "wb").write(received)
-print(out, "exit", p.returncode, "stream bytes", len(received))
+
+def oml_config(out):
+    collects = "".join(
+        f"<collect url='file:{out}/{s}.oml' encoding='text'>"
+        f"<stream name='{s}' mp='{s}' samples='1' /></collect>"
+        for s in STREAMS
+    )
+    return f"<omlc id='node' exp_id='1'>{collects}</omlc>"
+
+
+def read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_file(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def receive(server, received):
+    stream, _ = server.accept()
+    while data := stream.recv(65536):
+        received.extend(data)
+
+
+def leave_out_liboml2(out):
+    """What only liboml2 writes: its banner in the messages, and a NUL over
+    the last character of a value that ends with its buffer (mbuf_print), a
+    ? here"""
+    messages = read_file(f"{out}/stderr.txt").splitlines(keepends=True)
+    write_file(f"{out}/stderr.txt", b"".join(m for m in messages if b"OML Client" not in m))
+    for s in STREAMS:
+        path = f"{out}/{s}.oml"
+        if os.path.exists(path):
+            write_file(path, read_file(path).replace(b"\0", b"?"))
+
+
+def missing_rows(out):
+    """Measures of the JSON lines files that are not in the OML files"""
+    missing = 0
+    for s in STREAMS:
+        missing += len(read_file(f"{out}/{s}.jsonl").splitlines())
+        path = f"{out}/{s}.oml"
+        if os.path.exists(path):
+            missing -= sum(b"\t" in line for line in read_file(path).splitlines())
+    return missing
+
+
+def main(binary, capture, out):
+    os.makedirs(out, exist_ok=True)
+    for s in STREAMS:
+        # liboml2 appends to a file that exists
+        if os.path.exists(f"{out}/{s}.oml"):
+            os.remove(f"{out}/{s}.oml")
+    config = f"{out}/oml.xml"
+    write_file(config, oml_config(out).encode())
+    server = socket.create_server(("127.0.0.1", 0))
+    streamed = bytearray()
+    receiver = threading.Thread(target=receive, args=(server, streamed), daemon=True)
+    receiver.start()
+    master, slave = pty.openpty()
+
+    args = [binary, "-t", os.ttyname(slave), "-c", config]
+    args += ["-s", f"127.0.0.1:{server.getsockname()[1]}"]
+    for s in STREAMS:
+        args += ["-j", f"{s}={out}/{s}.jsonl"]
+    args += read_file(f"{capture}/options.txt").decode().split()
+    with open(f"{out}/stderr.txt", "wb") as stderr:
+        program = subprocess.Popen(args, stdin=subprocess.PIPE, stderr=stderr)
+    time.sleep(STEP_S)
+    program.stdin.write(read_file(f"{capture}/commands.txt"))
+    program.stdin.flush()
+    time.sleep(STEP_S)
+    data = read_file(f"{capture}/control_node.bin")
+    for i in range(0, len(data), 2048):
+        os.write(master, data[i:i + 2048])
+        time.sleep(0.002)
+    time.sleep(STEP_S)
+    program.stdin.close()
+    status = program.wait(timeout=10)
+
+    receiver.join(timeout=10)
+    write_file(f"{out}/stream.jsonl", streamed)
+    sent = b""
+    while select.select([master], [], [], 0)[0]:
+        sent += os.read(master, 4096)
+    write_file(f"{out}/serial.bin", sent)
+    os.remove(config)
+    leave_out_liboml2(out)
+    print(out, "exit status", status)
+    if missing := missing_rows(out):
+        sys.exit(f"{missing} measures missing in the OML files: liboml2 loses "
+                 "some in some runs, run it again")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

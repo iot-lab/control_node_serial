@@ -1,0 +1,13 @@
+protocol: 5
+domain: 1
+start-time: 1797953695
+sender-id: node
+app-name: control_node_measures
+schema: 0 _experiment_metadata subject:string key:string value:string 
+schema: 4 control_node_measures_event timestamp_s:uint32 timestamp_us:uint32 value:uint32 name:string 
+content: text
+
+2.687371	4	1	1800000000	500	1	pps
+2.687395	4	2	1800000000	37	1	gpio0
+2.687407	4	3	1800000001	37	0	gpio0
+2.687419	4	4	1800000001	900	7	gpio12

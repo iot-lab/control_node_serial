@@ -1,0 +1,11 @@
+start battery
+stop dc_charge
+config_gpio start pps,gpio1
+config_gpio start gpio3
+config_gpio stop
+config_consumption_measure start BATT p 1 v 0 c 1 -p 8244 -a 1024
+config_consumption_measure start 3.3V p 1 v 0 c 1 -p 100 -a 4
+config_radio_measure 10 50 1
+test_radio_ping_pong start 22 3dBm
+test_pps start
+last command

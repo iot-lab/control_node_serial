@@ -1,0 +1,41 @@
+start dc
+green_led_blink
+set_time
+set_node_id m3 105
+start dc
+config_consumption_measure stop
+config_radio_stop
+start dc
+config_consumption_measure start 3.3V p 1 v 1 c 1 -p 140 -a 4
+config_radio_stop
+start dc
+config_consumption_measure start 3.3V p 0 v 0 c 1 -p 332 -a 1
+config_radio_stop
+start dc
+config_consumption_measure start 3.3V p 0 v 0 c 1 -p 1100 -a 16
+config_radio_stop
+start dc
+config_consumption_measure start 3.3V p 1 v 1 c 0 -p 8244 -a 4
+config_radio_stop
+start dc
+config_consumption_measure stop
+config_radio_measure 11,26 50 2
+start dc
+config_consumption_measure stop
+config_radio_sniffer 26 0
+start dc
+config_consumption_measure start 3.3V p 0 v 0 c 1 -p 140 -a 4
+config_radio_measure 26 100 0
+start dc
+config_consumption_measure start 3.3V p 0 v 0 c 1 -p 588 -a 64
+config_radio_stop
+start dc
+config_consumption_measure stop
+config_radio_stop
+start dc
+config_consumption_measure stop
+config_radio_stop
+start dc
+green_led_on
+stop dc
+last command
