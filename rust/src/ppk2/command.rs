@@ -20,6 +20,8 @@ pub struct ConsumptionConfig {
     /// Min and max of the samples of a measure sent with it (several
     /// samples a measure only)
     pub minmax: bool,
+    /// Samples after a change of range smoothed, else the raw ones
+    pub smooth: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,21 +60,29 @@ pub fn parse(line: &str) -> Result<Command, String> {
     }
 }
 
-/// `p <0|1> v <0|1> c <0|1> -p <period us> -a <average> [-m <0|1>]`
+/// `p <0|1> v <0|1> c <0|1> -p <period us> -a <average> [-m <0|1>] [-s <0|1>]`
 ///
 /// The measure lasts period x average, as on the M3, made of
 /// period x average / 10 us samples of the PPK2. `-m` sends the min and
-/// max of these samples with each measure, on by default.
+/// max of these samples with each measure, `-s` smooths the ones after a
+/// change of range (`RangeSmoother`), raw without it; both on by default.
 fn parse_consumption(words: &[&str]) -> Option<ConsumptionConfig> {
     let flag = |s: &str| match s {
         "0" => Some(false),
         "1" => Some(true),
         _ => None,
     };
-    let (words, minmax) = match words {
-        [head @ .., "-m", m] => (head, flag(m)?),
-        _ => (words, true),
-    };
+    let (mut minmax, mut smooth) = (true, true);
+    let mut words = words;
+    while let [head @ .., option @ ("-m" | "-s"), value] = words {
+        let value = flag(value)?;
+        if *option == "-m" {
+            minmax = value;
+        } else {
+            smooth = value;
+        }
+        words = head;
+    }
     let [
         p_key,
         p,
@@ -100,6 +110,7 @@ fn parse_consumption(words: &[&str]) -> Option<ConsumptionConfig> {
         current: flag(c)?,
         samples,
         minmax,
+        smooth,
     })
 }
 
@@ -137,11 +148,23 @@ mod tests {
                 current: true,
                 samples: 440,
                 minmax: true,
+                smooth: true,
             })))
         );
         match parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1 -m 0") {
-            Ok(Command::Consumption(Some(c))) => assert!(!c.minmax && c.samples == 10),
+            Ok(Command::Consumption(Some(c))) => {
+                assert!(!c.minmax && c.smooth && c.samples == 10);
+            }
             other => panic!("{other:?}"),
+        }
+        for (options, minmax) in [("-s 0", true), ("-m 0 -s 0", false), ("-s 0 -m 0", false)] {
+            let start = "config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1";
+            match parse(&format!("{start} {options}")) {
+                Ok(Command::Consumption(Some(c))) => {
+                    assert!(!c.smooth && c.minmax == minmax, "{options}");
+                }
+                other => panic!("{options}: {other:?}"),
+            }
         }
         assert!(
             parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1 -m 2").is_err()

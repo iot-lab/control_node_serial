@@ -484,12 +484,13 @@ impl Measuring {
         }
         self.prev_logic = Some(sample.logic);
 
-        let current = self
-            .smoother
-            .apply(self.cal.current(&sample, self.mv), sample.range);
+        let raw = self.cal.current(&sample, self.mv);
+        // fed without measures too: its averages are right when they start
+        let smooth = self.smoother.apply(raw, sample.range);
         let Some(avg) = &mut self.averager else {
             return;
         };
+        let current = if avg.config.smooth { smooth } else { raw };
         if avg.count == 0 {
             avg.first = index;
         }
@@ -906,6 +907,37 @@ mod tests {
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ppk2-{name}-{}.jsonl", std::process::id()))
+    }
+
+    #[test]
+    fn raw_values_without_the_smoothing() {
+        let path = temp("raw");
+        // 5 mA in the range 2, then the range 3: 43 mA, 5 mA again
+        let peak = |options: &str| {
+            let mut m = measuring(None, &path);
+            let start = "config_consumption_measure start 3.3V p 0 v 0 c 1 -p 10 -a 1";
+            m.apply(command::parse(&format!("{start}{options}")).unwrap())
+                .unwrap();
+            for n in 0..20u64 {
+                let (adc, range) = match n {
+                    0..10 => (5, 2),
+                    10 => (43, 3),
+                    _ => (5, 3),
+                };
+                let word = u32::from_le_bytes(word(n, adc, false)) | range << 14;
+                assert_eq!(m.samples(&word.to_le_bytes()), 4);
+            }
+            m.outputs.stop();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let currents = text.lines().map(|l| {
+                let value = l.split("\"current\":").nth(1).unwrap();
+                value.trim_end_matches('}').parse::<f64>().unwrap()
+            });
+            currents.fold(0.0, f64::max) * 1e3
+        };
+        assert!((peak(" -s 0") - 43.0).abs() < 0.01);
+        assert!((peak("") - (5.0 + 0.18 * 38.0)).abs() < 0.01);
     }
 
     #[test]

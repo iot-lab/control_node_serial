@@ -32,7 +32,8 @@ outputs (OML files, JSON lines files, streaming socket):
   replaced by a moving average, as in the Power Profiler application of
   Nordic: they read far too high (43 mA for 5.7 mA at the change at 5 mA).
   Between 5 and 6 mA the PPK2 keeps changing its range and the averages
-  stay some percents too high.
+  stay some percents too high. `-s 0` at the end of the
+  `config_consumption_measure start` command gives the raw values.
   A measure averaging several samples also carries their min and max
   (`power_min`, `power_max`, `current_min`, `current_max` in the JSON
   lines, not in OML), unless `-m 0` ends the `config_consumption_measure
