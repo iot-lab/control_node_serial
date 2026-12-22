@@ -39,6 +39,9 @@ const PULSE_VALID_SAMPLES: f64 = 500_000.0;
 const MAX_PERIOD_ERROR: f64 = 200e-6;
 /// Pulses further apart than this are not compared, in seconds
 const MAX_PULSE_GAP_S: f64 = 10.0;
+/// Reads over this time at least give a period good enough to count the
+/// samples between two pulses, in seconds: their delays vary by up to some ms
+const MIN_ARRIVALS_S: f64 = 10.0;
 
 /// Readings of the wall clock its line is fitted over: about 0.5 s
 const WALL_READINGS: usize = 16;
@@ -280,15 +283,20 @@ impl SampleClock {
     /// negative when samples were received twice. None without a previous
     /// pulse in the last MAX_PULSE_GAP_S seconds. The period of the samples
     /// is the fitted one: the crystals of the gateway and of the PPK2 may
-    /// differ by some tens of ppm, tens of samples over 10 s.
+    /// differ by some tens of ppm, tens of samples over 10 s. The nominal one
+    /// at the first pulses: the first reads give one up to 200 ppm off.
     pub fn missing_at_pulse(&self, index: u64, time: f64) -> Option<i64> {
         let &(i0, t0) = self.pulses.back()?;
         let dt = time - t0;
         if !(0.0..MAX_PULSE_GAP_S).contains(&dt) {
             return None;
         }
+        let arrivals_s = match (self.arrivals.front(), self.arrivals.back()) {
+            (Some(first), Some(last)) => last.1 - first.1,
+            _ => 0.0,
+        };
         let period = settled(self.pulse_fit)
-            .or(settled(self.arrival_fit))
+            .or(settled(self.arrival_fit).filter(|_| arrivals_s >= MIN_ARRIVALS_S))
             .unwrap_or(SAMPLE_PERIOD_S);
         let expected = (dt / period).round() as i64;
         Some(expected - (index as f64 - 0.5 - i0) as i64)
@@ -545,6 +553,19 @@ mod tests {
     }
 
     #[test]
+    fn first_pulses_counted_without_the_arrivals() {
+        // reads of the first 1.6 s, their delay longer by 150 us a second:
+        // the period they give is 15 samples a second off, none is missing
+        let mut clock = SampleClock::new();
+        for k in 1..=40u64 {
+            let read = k as f64 * 0.04;
+            clock.add_arrival(k * 4_000, read * 1.000_15 + 0.0047);
+        }
+        clock.add_pulse(50_000, 0.5);
+        assert_eq!(clock.missing_at_pulse(150_000, 1.5), Some(0));
+    }
+
+    #[test]
     fn count_with_the_fitted_period() {
         // crystals 60 ppm apart: 60 samples over 10 s, none missing
         let mut clock = SampleClock::new();
@@ -552,5 +573,12 @@ mod tests {
             clock.add_pulse(k * 100_006, k as f64);
         }
         assert_eq!(clock.missing_at_pulse(5 * 100_006 + 900_054, 14.0), Some(0));
+        // the pulses restarted: from the reads of the last 12 s
+        clock.reset_pulses();
+        for k in 1..=300u64 {
+            clock.add_arrival(k * 4_000, k as f64 * 0.04 / 1.000_06 + 0.0047);
+        }
+        clock.add_pulse(1_000_000, 10.0);
+        assert_eq!(clock.missing_at_pulse(1_900_054, 19.0), Some(0));
     }
 }
