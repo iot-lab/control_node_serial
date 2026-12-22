@@ -31,6 +31,11 @@ const D7: u8 = 1 << 7;
 const PULSE_KEEP_S: f64 = 5.0;
 /// Largest distance between a D7 edge and its pulse, in s
 const PULSE_MATCH_S: f64 = 0.3;
+/// Time of a PPS edge from the last read, after its whole second, in s: the
+/// reads are some ms late, never early. Out of it, the pulses are not aligned
+/// with the clock of the gateway (PTP not locked): dates up to half a second
+/// wrong if they were used
+const PPS_LATE_S: std::ops::Range<f64> = -0.002..0.05;
 /// Differences between the samples counted and the pulse times below this
 /// are the dating error, not losses
 const LOSS_THRESHOLD: i64 = 10;
@@ -312,6 +317,8 @@ struct Measuring {
     /// Last pulse taken, or last time none was expected
     last_pulse: Instant,
     pulses_missing: bool,
+    /// Offset of the last PPS edge, when it was too large to use it
+    pps_offset: Option<f64>,
     /// Samples in a row out of their order, index of the first one
     out_of_order: u32,
     in_order: u64,
@@ -398,13 +405,20 @@ impl Measuring {
             return;
         }
         let missing = self.last_pulse.elapsed() >= NO_PULSE_TIMEOUT;
-        if missing != self.pulses_missing {
-            self.pulses_missing = missing;
-            error(if missing {
-                "D7: no pulse for 10 s, samples dated by the USB reads, some ms late"
-            } else {
-                "D7: pulses again"
-            });
+        if missing == self.pulses_missing {
+            return;
+        }
+        self.pulses_missing = missing;
+        match (missing, self.pps_offset) {
+            (false, _) => error("D7: pulses again"),
+            (true, None) => {
+                error("D7: no pulse for 10 s, samples dated by the USB reads, some ms late");
+            }
+            (true, Some(offset)) => error(&format!(
+                "D7: pulses {:.0} ms off the seconds of the clock of the gateway (PTP not \
+                 locked?), not used, samples dated by the USB reads, some ms late",
+                offset * 1e3
+            )),
         }
     }
 
@@ -549,18 +563,24 @@ impl Measuring {
             (Some(t), _) | (None, Some(t)) => t,
             (None, None) => return,
         };
+        let mut pps_offset = None;
         let found = match pulses {
             Pulses::Line(times) => times
                 .lock()
                 .unwrap()
                 .iter()
                 .copied()
-                .min_by(|a, b| (a - estimate).abs().total_cmp(&(b - estimate).abs())),
-            Pulses::Pps => Some(self.wall.nearest_second(estimate)),
+                .min_by(|a, b| (a - estimate).abs().total_cmp(&(b - estimate).abs()))
+                .filter(|t| (t - estimate).abs() < PULSE_MATCH_S),
+            Pulses::Pps => {
+                let second = self.wall.nearest_second(estimate);
+                let late = estimate - second;
+                pps_offset = Some(late).filter(|late| !PPS_LATE_S.contains(late));
+                pps_offset.is_none().then_some(second)
+            }
         };
-        let Some(time) = found.filter(|t| (t - estimate).abs() < PULSE_MATCH_S) else {
-            return;
-        };
+        self.pps_offset = pps_offset;
+        let Some(time) = found else { return };
         self.last_pulse = Instant::now();
         // The PPK2 counter misses losses of whole multiples of 64 samples:
         // the count between pulses gives them. Missing samples move the
@@ -640,6 +660,7 @@ pub fn run(args: Args) -> Result<(), String> {
         powered: false,
         last_pulse: Instant::now(),
         pulses_missing: false,
+        pps_offset: None,
         out_of_order: 0,
         in_order: 0,
         averager: None,
@@ -855,6 +876,7 @@ mod tests {
             powered: true,
             last_pulse: Instant::now(),
             pulses_missing: false,
+            pps_offset: None,
             out_of_order: 0,
             in_order: 0,
             averager: None,
@@ -973,6 +995,23 @@ mod tests {
             m.clock.measure_period_ns(900_000, 10, m.wall.rate()),
             92_000
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pps_not_aligned_not_used() {
+        let path = temp("unlocked");
+        // before and after the whole seconds; the reads are 4.7 ms late
+        for (phase, seen) in [(0.2, 0.2047), (-0.1, -0.0953)] {
+            let mut m = measuring(Some(Pulses::Pps), &path);
+            let t0 = m.wall.nearest_second(100.0) + phase;
+            let high: Vec<_> = (1..4).map(|k| (k * 100_000, k * 100_000 + 9_000)).collect();
+            feed(&mut m, t0, 0, 350_000, &high);
+            assert!(!m.clock.pulse_locked(350_000));
+            assert!((m.pps_offset.unwrap() - seen).abs() < 1e-4);
+            // dated by the reads
+            assert!((m.time(350_000) - (t0 + 3.5047)).abs() < 1e-4);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 

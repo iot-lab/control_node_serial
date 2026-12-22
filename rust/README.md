@@ -19,7 +19,8 @@ outputs (OML files, JSON lines files, streaming socket):
   clock.
   D7 may be driven by a pulse per second instead (`--pps`), aligned with
   the clock of the gateway (PTP): each edge is dated at the nearest whole
-  second. Its pulses must be high for 20 ms at least. The edges seen in
+  second, if it is on it: the pulses of a PTP clock not locked yet are not
+  used, an error line tells it. They must be high for 20 ms at least. The edges seen in
   the 0.3 s after a power on of the DUT are not taken: D7 may go through a
   level shifter it supplies. Without pulses for 10 s, an error line tells
   that the samples are dated by the USB reads.
