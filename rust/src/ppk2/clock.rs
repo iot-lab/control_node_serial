@@ -14,13 +14,15 @@
 //! 4.5 us deviation). This delay is documented, not corrected: it depends
 //! on the gateway, its kernel and its USB load.
 //!
-//! The anchors are in monotonic time (CLOCK_MONOTONIC): a step of the wall
-//! clock of the gateway (NTP or PTP) does not touch the fits, the dates of
-//! the samples follow it at once (`WallClock`). The adjustments of the rate
-//! of the clock apply to both.
+//! The anchors are in the time of the crystal of the gateway
+//! (CLOCK_MONOTONIC_RAW): NTP and PTP neither step nor slew it, unlike the
+//! wall clock and CLOCK_MONOTONIC, which chrony may run 10 % off to catch up
+//! some seconds. The fits and the count of the samples only depend on the
+//! two crystals; the dates are then converted to the wall clock, as it is
+//! at that time (`WallClock`).
 
 use std::collections::VecDeque;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Nominal sample period of the PPK2, in seconds
 pub const SAMPLE_PERIOD_S: f64 = 10e-6;
@@ -38,80 +40,143 @@ const MAX_PERIOD_ERROR: f64 = 200e-6;
 /// Pulses further apart than this are not compared, in seconds
 const MAX_PULSE_GAP_S: f64 = 10.0;
 
-/// Changes of the offset between the wall clock and the monotonic one below
-/// this are the reading error, not steps, in seconds
-const MIN_STEP_S: f64 = 200e-6;
+/// Readings of the wall clock its line is fitted over: about 0.5 s
+const WALL_READINGS: usize = 16;
+/// A reading further than this from the line starts an other one: the wall
+/// clock runs at an other rate, in seconds
+const WALL_DEVIATION_S: f64 = 20e-6;
+/// The wall clock is slewed by 10 % at most: what moves it more is a step,
+/// from this size, in seconds
+const MAX_SLEW: f64 = 0.11;
+const MIN_STEP_S: f64 = 1e-3;
+/// A reading that took long (the process was preempted) is not used, for
+/// this time at most, in seconds
+const MAX_READING_AGE_S: f64 = 1.0;
 
-/// Wall clock of the gateway from the monotonic one
+/// Time of the crystal of the gateway, in seconds
+pub fn raw_s() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid pointer to a timespec on the stack
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+/// Wall clock of the gateway as a function of the raw one: a line fitted over
+/// the last readings of both, started again when the rate changes
 pub struct WallClock {
-    start: Instant,
-    /// Wall time at monotonic time 0
-    offset: f64,
+    /// Whole seconds of the wall clock at the start: the dates in seconds
+    /// since the epoch are known within 240 ns only in f64
+    base: i64,
+    /// (raw time, wall time - base - raw time)
+    readings: VecDeque<(f64, f64)>,
+    /// wall time - base - raw time = a + b * raw time
+    line: (f64, f64),
 }
 
 impl WallClock {
     pub fn new() -> Self {
-        let start = Instant::now();
+        let base = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let (_, reading) = Self::read(base);
         WallClock {
-            start,
-            offset: Self::measure(start),
+            base,
+            readings: VecDeque::from([reading]),
+            line: (reading.1, 0.0),
         }
     }
 
-    /// Offset read between two readings of the monotonic clock, the
-    /// closest ones of a few tries
-    fn measure(start: Instant) -> f64 {
-        let mut best = (f64::INFINITY, 0.0);
+    /// Wall clock read between two readings of the raw one, the closest ones
+    /// of a few tries: time between them, reading
+    fn read(base: i64) -> (f64, (f64, f64)) {
+        let mut best = (f64::INFINITY, (0.0, 0.0));
         for _ in 0..5 {
-            let before = start.elapsed().as_secs_f64();
+            let before = raw_s();
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64();
-            let after = start.elapsed().as_secs_f64();
+                .unwrap_or_default();
+            let after = raw_s();
             if after - before < best.0 {
-                best = (after - before, wall - (before + after) / 2.0);
+                let raw = (before + after) / 2.0;
+                let wall =
+                    (wall.as_secs() as i64 - base) as f64 + f64::from(wall.subsec_nanos()) * 1e-9;
+                best = (after - before, (raw, wall - raw));
             }
         }
-        best.1
+        best
     }
 
-    /// Seconds of the monotonic clock
-    pub fn now(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
-    }
-
-    /// `t` in seconds of the monotonic clock
-    pub fn at(&self, t: Instant) -> f64 {
-        t.saturating_duration_since(self.start).as_secs_f64()
-    }
-
-    pub fn wall(&self, time: f64) -> f64 {
-        time + self.offset
-    }
-
-    /// The step of the wall clock since the last call, if any
-    pub fn step(&mut self) -> Option<f64> {
-        self.moved(Self::measure(self.start))
-    }
-
-    fn moved(&mut self, offset: f64) -> Option<f64> {
-        let step = offset - self.offset;
-        if step.abs() < MIN_STEP_S {
+    /// Read the clocks again, at each read of the PPK2; the step of the wall
+    /// clock since the last time, if any
+    pub fn update(&mut self) -> Option<f64> {
+        let (took, reading) = Self::read(self.base);
+        let age = reading.0 - self.readings.back().map_or(0.0, |last| last.0);
+        if took > WALL_DEVIATION_S && age < MAX_READING_AGE_S {
             return None;
         }
-        self.offset = offset;
-        Some(step)
+        self.add(reading)
     }
 
-    #[cfg(test)]
-    pub fn shift(&mut self, step: f64) {
-        self.offset += step;
+    fn add(&mut self, reading: (f64, f64)) -> Option<f64> {
+        let mut step = None;
+        if let Some(&last) = self.readings.back() {
+            let moved = reading.1 - last.1;
+            let deviation = reading.1 - (self.line.0 + self.line.1 * reading.0);
+            if moved.abs() > MIN_STEP_S + MAX_SLEW * (reading.0 - last.0) {
+                step = Some(moved);
+                self.readings.clear();
+            } else if deviation.abs() > WALL_DEVIATION_S {
+                self.readings.clear();
+                self.readings.push_back(last);
+            }
+        }
+        self.readings.push_back(reading);
+        if self.readings.len() > WALL_READINGS {
+            self.readings.pop_front();
+        }
+        self.line = fit(&self.readings).unwrap_or((reading.1, 0.0));
+        step
     }
 
-    /// Monotonic time of the whole second the closest to `time`
+    /// Seconds since `base` at raw time `time`
+    fn wall(&self, time: f64) -> f64 {
+        time + self.line.0 + self.line.1 * time
+    }
+
+    /// Seconds of the wall clock in a second of the raw one
+    pub fn rate(&self) -> f64 {
+        1.0 + self.line.1
+    }
+
+    /// Date (s, us) of raw time `time`
+    pub fn date(&self, time: f64) -> (u32, u32) {
+        let wall = self.wall(time);
+        let mut s = wall.floor();
+        let mut us = ((wall - s) * 1e6).round();
+        if us >= 1e6 {
+            s += 1.0;
+            us -= 1e6;
+        }
+        ((self.base + s as i64) as u32, us as u32)
+    }
+
+    /// Raw time of the whole second of the wall clock the closest to `time`
     pub fn nearest_second(&self, time: f64) -> f64 {
-        self.wall(time).round() - self.offset
+        let wall = self.wall(time);
+        time + (wall.round() - wall) / self.rate()
+    }
+
+    /// The wall clock moved by `step` seconds, running at `rate`
+    #[cfg(test)]
+    pub fn set(&mut self, step: f64, rate: f64, time: f64) {
+        let offset = self.wall(time) - time + step;
+        let at = |t: f64| (t, offset + (rate - 1.0) * (t - time));
+        self.readings = VecDeque::from([at(time), at(time + 1.0)]);
+        self.line = fit(&self.readings).unwrap();
     }
 }
 
@@ -141,6 +206,12 @@ pub fn fit(points: &VecDeque<(f64, f64)>) -> Option<(f64, f64)> {
     }
     let b = sxy / sxx;
     Some((y0 + my - b * (x0 + mx), b))
+}
+
+/// Sample period of a fit, None while it is not settled (the first reads)
+fn settled(fit: Option<(f64, f64)>) -> Option<f64> {
+    fit.map(|f| f.1)
+        .filter(|p| (p / SAMPLE_PERIOD_S - 1.0).abs() < MAX_PERIOD_ERROR)
 }
 
 #[derive(Default)]
@@ -180,17 +251,22 @@ impl SampleClock {
     }
 
     /// Samples missing at the pulse dated `time` on sample `index`: the
-    /// nominal count since the previous pulse minus the samples received;
+    /// count expected since the previous pulse minus the samples received;
     /// negative when samples were received twice. None without a previous
-    /// pulse in the last MAX_PULSE_GAP_S seconds. The nominal period is
-    /// right within a few ppm: a few samples over 10 s.
+    /// pulse in the last MAX_PULSE_GAP_S seconds. The period of the samples
+    /// is the fitted one: the crystals of the gateway and of the PPK2 may
+    /// differ by some tens of ppm, tens of samples over 10 s.
     pub fn missing_at_pulse(&self, index: u64, time: f64) -> Option<i64> {
         let &(i0, t0) = self.pulses.back()?;
         let dt = time - t0;
         if !(0.0..MAX_PULSE_GAP_S).contains(&dt) {
             return None;
         }
-        Some((dt / SAMPLE_PERIOD_S).round() as i64 - (index as f64 - 0.5 - i0) as i64)
+        let period = settled(self.pulse_fit)
+            .or(settled(self.arrival_fit))
+            .unwrap_or(SAMPLE_PERIOD_S);
+        let expected = (dt / period).round() as i64;
+        Some(expected - (index as f64 - 0.5 - i0) as i64)
     }
 
     /// Forget the pulse anchors: the samples before them are not counted
@@ -241,28 +317,20 @@ impl SampleClock {
         self.arrival_fit.map(|f| f.1)
     }
 
-    /// Time between two measures of `samples` samples, in ns: from the
-    /// slope of the fit, as the difference of two epoch times in f64 is
-    /// only known within 240 ns. The nominal period while the fit is not
-    /// settled (first reads).
-    pub fn measure_period_ns(&self, index: u64, samples: u32) -> u64 {
-        let period = self
-            .period(index)
-            .filter(|p| (p / SAMPLE_PERIOD_S - 1.0).abs() < MAX_PERIOD_ERROR)
-            .unwrap_or(SAMPLE_PERIOD_S);
-        (period * f64::from(samples) * 1e9).round() as u64
+    /// `period`, the nominal one while the fits are not settled
+    fn sample_period(&self, index: u64) -> f64 {
+        self.pulse_fit
+            .filter(|_| self.pulse_locked(index))
+            .and_then(|f| settled(Some(f)))
+            .or(settled(self.arrival_fit))
+            .unwrap_or(SAMPLE_PERIOD_S)
     }
-}
 
-/// Split a time in seconds into (s, us)
-pub fn split_time(time: f64) -> (u64, u32) {
-    let mut s = time.floor();
-    let mut us = ((time - s) * 1e6).round();
-    if us >= 1e6 {
-        s += 1.0;
-        us -= 1e6;
+    /// Time between two measures of `samples` samples, in ns of a clock
+    /// running at `rate`
+    pub fn measure_period_ns(&self, index: u64, samples: u32, rate: f64) -> u64 {
+        (self.sample_period(index) * f64::from(samples) * rate * 1e9).round() as u64
     }
-    (s as u64, us as u32)
 }
 
 #[cfg(test)]
@@ -282,19 +350,21 @@ mod tests {
     #[test]
     fn measure_period_from_the_slope() {
         let mut clock = SampleClock::new();
-        assert_eq!(clock.measure_period_ns(0, 10), 100_000);
+        assert_eq!(clock.measure_period_ns(0, 10, 1.0), 100_000);
         // 20 ppm slow: 2 ns on 100 us, not visible in epoch times
         let t0 = 1_797_929_943.0;
         for k in 0..=20u64 {
             clock.add_pulse(k * 100_000, t0 + (k * 100_000) as f64 * 10.0002e-6);
         }
-        assert_eq!(clock.measure_period_ns(2_000_000, 10), 100_002);
-        assert_eq!(clock.measure_period_ns(2_000_000, 1), 10_000);
+        assert_eq!(clock.measure_period_ns(2_000_000, 10, 1.0), 100_002);
+        // the wall clock slewed
+        assert_eq!(clock.measure_period_ns(2_000_000, 10, 0.95), 95_002);
+        assert_eq!(clock.measure_period_ns(2_000_000, 1, 1.0), 10_000);
         // a wild fit is not used
         let mut clock = SampleClock::new();
         clock.add_pulse(0, t0);
         clock.add_pulse(100_000, t0 + 1.1);
-        assert_eq!(clock.measure_period_ns(100_000, 10), 100_000);
+        assert_eq!(clock.measure_period_ns(100_000, 10, 1.0), 100_000);
     }
 
     #[test]
@@ -351,23 +421,76 @@ mod tests {
         assert!((clock.arrival_time(299_000).unwrap() - (t0 + 2.402)).abs() < 1e-6);
     }
 
-    #[test]
-    fn steps_of_the_wall_clock() {
-        let mut wall = WallClock::new();
-        assert_eq!(wall.step(), None);
-        let offset = wall.offset;
-        // 8 months, or a second back: the monotonic time has not moved
-        assert_eq!(wall.moved(offset - 2.0), Some(-2.0));
-        assert_eq!(wall.moved(offset - 2.0 + 20e-6), None);
-        assert_eq!(wall.wall(10.0), offset - 2.0 + 10.0);
-        wall.moved(1_800_000_000.25);
-        assert!((wall.nearest_second(9.755) - 9.75).abs() < 1e-6);
-        assert!((wall.nearest_second(9.745) - 9.75).abs() < 1e-6);
+    /// A wall clock from readings at 25 Hz, `offset` its difference with
+    /// the raw one, with 1 us of reading noise
+    fn follow(wall: &mut WallClock, from: f64, to: f64, offset: impl Fn(f64) -> f64) -> Vec<f64> {
+        let mut steps = Vec::new();
+        let n = ((to - from) / 0.04) as usize;
+        for k in 0..n {
+            let t = from + k as f64 * 0.04;
+            let noise = [0.6e-6, -1e-6, 0.3e-6, 0.9e-6, -0.8e-6][k % 5];
+            steps.extend(wall.add((t, offset(t) + noise)));
+        }
+        steps
     }
 
     #[test]
-    fn split() {
-        assert_eq!(split_time(12.5), (12, 500_000));
-        assert_eq!(split_time(12.9999999), (13, 0));
+    fn wall_clock_followed() {
+        let raw = 1_000_000.0;
+        let mut wall = WallClock {
+            base: 1_797_000_000,
+            readings: VecDeque::from([(raw, 0.25)]),
+            line: (0.25, 0.0),
+        };
+        let error = |wall: &WallClock, t: f64, offset: f64| (wall.wall(t) - t - offset).abs();
+        // 20 ppm, the correction of the crystal by NTP
+        let ntp = |t: f64| 0.25 + 20e-6 * (t - raw);
+        assert!(follow(&mut wall, raw, raw + 10.0, ntp).is_empty());
+        assert!(error(&wall, raw + 9.95, ntp(raw + 9.95)) < 1e-6);
+        assert!((wall.rate() - 1.000_02).abs() < 5e-6);
+        // slewed by 8 %: followed from the second reading, not a step
+        let t1 = raw + 10.0;
+        let slew = |t: f64| ntp(t1) - 0.08 * (t - t1);
+        assert!(follow(&mut wall, t1, t1 + 5.0, slew).is_empty());
+        assert!(error(&wall, t1 + 4.95, slew(t1 + 4.95)) < 2e-6);
+        assert!((wall.rate() - 0.92).abs() < 1e-4);
+        // stepped
+        let t2 = t1 + 5.0;
+        let back = |t: f64| slew(t2) + 3.0 + 20e-6 * (t - t2);
+        let steps = follow(&mut wall, t2, t2 + 1.0, back);
+        assert_eq!(steps.len(), 1);
+        assert!((steps[0] - 3.0).abs() < 0.01);
+        assert!(error(&wall, t2 + 0.95, back(t2 + 0.95)) < 2e-6);
+    }
+
+    #[test]
+    fn dates() {
+        let wall = WallClock {
+            base: 1_797_633_824,
+            readings: VecDeque::new(),
+            line: (-99.75, 0.0),
+        };
+        assert_eq!(wall.date(100.0), (1_797_633_824, 250_000));
+        assert_eq!(wall.date(100.749_999_6), (1_797_633_825, 0));
+        assert_eq!(wall.date(99.0), (1_797_633_823, 250_000));
+        assert!((wall.nearest_second(100.745) - 100.75).abs() < 1e-9);
+        assert!((wall.nearest_second(100.755) - 100.75).abs() < 1e-9);
+        // the clocks of this machine
+        let mut wall = WallClock::new();
+        assert_eq!(wall.update(), None);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let (s, us) = wall.date(raw_s());
+        let date = f64::from(s) + f64::from(us) * 1e-6;
+        assert!((date - now.as_secs_f64()).abs() < 0.01);
+    }
+
+    #[test]
+    fn count_with_the_fitted_period() {
+        // crystals 60 ppm apart: 60 samples over 10 s, none missing
+        let mut clock = SampleClock::new();
+        for k in 0..=5u64 {
+            clock.add_pulse(k * 100_006, k as f64);
+        }
+        assert_eq!(clock.missing_at_pulse(5 * 100_006 + 900_054, 14.0), Some(0));
     }
 }

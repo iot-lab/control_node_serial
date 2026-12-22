@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpiocdev::line::Value;
 
-use super::clock::{SampleClock, WallClock, split_time};
+use super::clock::{SampleClock, WallClock, raw_s};
 use super::command::{self, Command, ConsumptionConfig, EVENT_LINES};
 use super::{Calibration, Mode, Ppk2, Sample};
 use crate::outputs::collector_protocol::{CURRENT, MINMAX, POWER, VOLTAGE};
@@ -28,7 +28,7 @@ use crate::print_error;
 
 const D7: u8 = 1 << 7;
 /// Pulses kept to date the D7 edges, in s
-const PULSE_KEEP: Duration = Duration::from_secs(5);
+const PULSE_KEEP_S: f64 = 5.0;
 /// Largest distance between a D7 edge and its pulse, in s
 const PULSE_MATCH_S: f64 = 0.3;
 /// Differences between the samples counted and the pulse times below this
@@ -224,8 +224,8 @@ fn error(msg: &str) {
 }
 
 /// Set the pulse line at each second of the gateway clock, 100 ms high;
-/// the time of each rising edge (monotonic) goes to `pulses`
-fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<Instant>>>) {
+/// the raw time of each rising edge goes to `pulses`
+fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<f64>>>) {
     let req = match gpiocdev::Request::builder()
         .on_chip(&chip)
         .with_consumer("control_node_serial")
@@ -244,13 +244,13 @@ fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<Instant>>>) 
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
         thread::sleep(Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into()));
-        let before = Instant::now();
+        let before = raw_s();
         let _ = req.set_lone_value(Value::Active);
-        let took = before.elapsed();
+        let after = raw_s();
         {
             let mut queue = pulses.lock().unwrap();
-            queue.push_back(before + took / 2);
-            while queue.front().is_some_and(|t| t.elapsed() > PULSE_KEEP) {
+            queue.push_back((before + after) / 2.0);
+            while queue.front().is_some_and(|t| *t < after - PULSE_KEEP_S) {
                 queue.pop_front();
             }
         }
@@ -291,7 +291,7 @@ struct Averager {
 /// What drives D7, once a second
 enum Pulses {
     /// This program: times of the edges
-    Line(Arc<Mutex<VecDeque<Instant>>>),
+    Line(Arc<Mutex<VecDeque<f64>>>),
     /// A PPS aligned with the clock of the gateway: the whole seconds
     Pps,
 }
@@ -326,11 +326,6 @@ struct Measuring {
     /// Pulses that disagreed with the count, not reported yet
     unreported_mismatches: u64,
     rises: RiseFilter,
-}
-
-fn sec_usec(time: f64) -> (u32, u32) {
-    let (s, us) = split_time(time);
-    (s as u32, us)
 }
 
 impl Measuring {
@@ -382,15 +377,14 @@ impl Measuring {
         self.last_pulse = Instant::now();
     }
 
-    /// Wall time of a sample
+    /// Raw time of a sample
     fn time(&self, index: u64) -> f64 {
-        let time = self.clock.time(index).unwrap_or_else(|| self.wall.now());
-        self.wall.wall(time)
+        self.clock.time(index).unwrap_or_else(raw_s)
     }
 
-    /// Step of the wall clock: the next samples are dated with the new one
+    /// Follow the wall clock: the next samples are dated with it
     fn check_wall_clock(&mut self) {
-        if let Some(step) = self.wall.step() {
+        if let Some(step) = self.wall.update() {
             error(&format!(
                 "clock of the gateway stepped by {step:.6} s, dates of the measures too"
             ));
@@ -464,7 +458,7 @@ impl Measuring {
             }
             let events = changed & self.gpio_mask;
             if events != 0 {
-                let (sec, usec) = sec_usec(self.time(index));
+                let (sec, usec) = self.wall.date(self.time(index));
                 for line in 0..EVENT_LINES {
                     if events & (1 << line) != 0 {
                         let value = u32::from(sample.logic >> line & 1);
@@ -505,11 +499,13 @@ impl Measuring {
         .into_iter()
         .filter(|(on, _)| *on)
         .fold(0, |m, (_, bit)| m | bit);
-        let (sec, usec) = sec_usec(self.time(first));
+        let (sec, usec) = self.wall.date(self.time(first));
         self.outputs.sampled(&SampledMeasure {
             sec,
             usec,
-            period_ns: self.clock.measure_period_ns(first, config.samples),
+            period_ns: self
+                .clock
+                .measure_period_ns(first, config.samples, self.wall.rate()),
             fields,
             voltage: (f64::from(self.mv) / 1000.0) as f32,
             current: mean as f32,
@@ -555,7 +551,7 @@ impl Measuring {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|t| self.wall.at(*t))
+                .copied()
                 .min_by(|a, b| (a - estimate).abs().total_cmp(&(b - estimate).abs())),
             Pulses::Pps => Some(self.wall.nearest_second(estimate)),
         };
@@ -681,7 +677,7 @@ pub fn run(args: Args) -> Result<(), String> {
             continue;
         }
         last_data = Instant::now();
-        let arrival = m.wall.now();
+        let arrival = raw_s();
         m.check_wall_clock();
         pending.extend_from_slice(&buf[..n]);
         m.clock
@@ -947,13 +943,31 @@ mod tests {
         feed(&mut m, t0, 0, 480_000, &high);
         assert!(m.clock.pulse_locked(480_000));
         let t = m.time(480_000);
-        let want = m.wall.wall(t0 + 4.8);
+        let want = t0 + 4.8;
         assert!((t - want).abs() < 6e-6, "{} us", (t - want) * 1e6);
         assert_eq!(m.unreported_mismatches + m.unreported_repeated, 0);
-        // the wall clock stepped: the next dates follow, the fit is kept
-        let before = m.time(480_000);
-        m.wall.shift(-2.0);
-        assert!((m.time(480_000) - before + 2.0).abs() < 1e-5);
+        // the wall clock steps back, then runs 8 % slow: the next pulses are
+        // 1.087 s apart, no sample is missing nor repeated
+        let at = t0 + 4.8;
+        let (sec, usec) = m.wall.date(at);
+        m.wall.set(-2.0, 1.0, at);
+        assert_eq!(m.wall.date(at), (sec - 2, usec));
+        m.wall.set(0.0, 0.92, at);
+        let edges: Vec<_> = (0..4)
+            .map(|k| {
+                let next = m.wall.nearest_second(at + 0.6 + f64::from(k) / 0.92);
+                ((next - t0) / 10e-6).ceil() as u64
+            })
+            .collect();
+        let high: Vec<_> = edges.iter().map(|e| (*e, e + 9_000)).collect();
+        feed(&mut m, t0, 480_000, 900_000, &high);
+        assert_eq!(m.unreported_mismatches + m.unreported_repeated + m.lost, 0);
+        assert!((m.time(900_000) - (t0 + 9.0)).abs() < 1e-5);
+        // dated by the slowed clock, in blocks that go on
+        assert_eq!(
+            m.clock.measure_period_ns(900_000, 10, m.wall.rate()),
+            92_000
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -983,13 +997,7 @@ mod tests {
         );
         assert_eq!(m.unreported_mismatches + m.unreported_repeated, 0);
         assert_eq!(m.lost, 0);
-        assert!((m.time(560_000) - m.wall.wall(t0 + 5.6)).abs() < 1e-5);
+        assert!((m.time(560_000) - (t0 + 5.6)).abs() < 1e-5);
         std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn time_split() {
-        assert_eq!(sec_usec(1797633824.9999996), (1797633825, 0));
-        assert_eq!(sec_usec(1797633824.25), (1797633824, 250000));
     }
 }

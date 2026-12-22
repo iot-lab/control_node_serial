@@ -3,10 +3,10 @@
 
 //! Measures sent to the measures-collector (plans/measures-collector/ of
 //! iot-lab-workspace): consumption and radio measures gathered in blocks,
-//! events and sniffer records in batches, sent every 100 ms. A sender
-//! thread owns the connection; the queue to it holds about a minute, past
-//! that records are dropped and a loss record tells the collector, by
-//! stream.
+//! the blocks, events and sniffer records in batches sent every 100 ms: the
+//! queue to the sender thread, which owns the connection, holds about a
+//! minute whatever the number of records. Past that records are dropped and
+//! a loss record tells the collector, by stream.
 //!
 //! The collector reports the records it wrote to the files: the others are
 //! kept, and sent again on the next connection when one breaks. The
@@ -36,10 +36,9 @@ const BLOCK_MAX: usize = 8192;
 /// A PPK2 measure further from the time its block gives it starts a new
 /// block (samples lost, clock dated again)
 const SAMPLED_SLACK_US: u64 = 2;
-/// Events and sniffer records of a batch
+/// Records of a batch
 const BATCH_MAX: usize = 1024;
-/// Blocks and batches queued for the sender: about a minute at one
-/// consumption block each 100 ms (radio, events and sniffer share it)
+/// Batches queued for the sender: about a minute at one each 100 ms
 const QUEUE: usize = 600;
 /// Bytes sent, or read from the queue, that the collector did not report
 /// as written: past it the queue is no longer read
@@ -408,7 +407,7 @@ pub struct CollectorOutput {
     radio_usec: u32,
     radio: Vec<(u32, u8, i8)>,
     radio_start: Instant,
-    /// Events and sniffer records
+    /// Closed blocks, events and sniffer records
     batch: Vec<Record>,
     batch_start: Instant,
     /// Measures dropped because the queue was full, not reported yet, by
@@ -532,26 +531,29 @@ impl CollectorOutput {
         }
     }
 
-    fn send_block(&mut self) {
+    // The closed blocks go in the batch: short ones, cut at gaps or by a
+    // wall clock corrected all the time, take no more places in the queue
+
+    fn close_block(&mut self) {
         if let Some(b) = self.block.take() {
-            self.queue(vec![Record::Consumption(b)]);
+            self.add_to_batch(Record::Consumption(b));
         }
     }
 
-    fn send_sampled(&mut self) {
+    fn close_sampled(&mut self) {
         if let Some(b) = self.sampled.take() {
-            self.queue(vec![Record::Sampled(b)]);
+            self.add_to_batch(Record::Sampled(b));
         }
     }
 
-    fn send_radio(&mut self) {
+    fn close_radio(&mut self) {
         if !self.radio.is_empty() {
             let measures = std::mem::take(&mut self.radio);
-            self.queue(vec![Record::Radio {
+            self.add_to_batch(Record::Radio {
                 sec: self.radio_sec,
                 usec: self.radio_usec,
                 measures,
-            }]);
+            });
         }
     }
 
@@ -571,8 +573,12 @@ impl CollectorOutput {
             let base = u64::from(b.sec) * 1_000_000 + u64::from(b.usec);
             b.fields == fields && b.measures.len() < BLOCK_MAX && block_dt(base, time_us).is_some()
         });
-        if !fits || self.block_start.elapsed() >= BLOCK_PERIOD {
-            self.send_block();
+        let due = self.block.is_some() && self.block_start.elapsed() >= BLOCK_PERIOD;
+        if !fits || due {
+            self.close_block();
+        }
+        if due {
+            self.send_batch();
         }
         let b = self.block.get_or_insert_with(|| ConsumptionBlock {
             sec,
@@ -610,8 +616,12 @@ impl CollectorOutput {
                 && b.current.len() < BLOCK_MAX
                 && time_us.abs_diff(expected) <= SAMPLED_SLACK_US
         });
-        if !fits || self.sampled_start.elapsed() >= BLOCK_PERIOD {
-            self.send_sampled();
+        let due = self.sampled.is_some() && self.sampled_start.elapsed() >= BLOCK_PERIOD;
+        if !fits || due {
+            self.close_sampled();
+        }
+        if due {
+            self.send_batch();
         }
         let b = self.sampled.get_or_insert_with(|| SampledBlock {
             sec: m.sec,
@@ -640,11 +650,12 @@ impl CollectorOutput {
         let time_us = u64::from(sec) * 1_000_000 + u64::from(usec);
         if !self.radio.is_empty() {
             let base = u64::from(self.radio_sec) * 1_000_000 + u64::from(self.radio_usec);
-            if self.radio.len() >= BLOCK_MAX
-                || block_dt(base, time_us).is_none()
-                || self.radio_start.elapsed() >= BLOCK_PERIOD
-            {
-                self.send_radio();
+            let due = self.radio_start.elapsed() >= BLOCK_PERIOD;
+            if self.radio.len() >= BLOCK_MAX || block_dt(base, time_us).is_none() || due {
+                self.close_radio();
+            }
+            if due {
+                self.send_batch();
             }
         }
         if self.radio.is_empty() {
@@ -690,16 +701,20 @@ impl CollectorOutput {
 
     /// Blocks older than the block period go out even without new measures
     pub fn tick(&mut self) {
-        if self.block_start.elapsed() >= BLOCK_PERIOD {
-            self.send_block();
+        let mut due = self.batch_start.elapsed() >= BLOCK_PERIOD;
+        if self.block.is_some() && self.block_start.elapsed() >= BLOCK_PERIOD {
+            self.close_block();
+            due = true;
         }
-        if self.sampled_start.elapsed() >= BLOCK_PERIOD {
-            self.send_sampled();
+        if self.sampled.is_some() && self.sampled_start.elapsed() >= BLOCK_PERIOD {
+            self.close_sampled();
+            due = true;
         }
-        if self.radio_start.elapsed() >= BLOCK_PERIOD {
-            self.send_radio();
+        if !self.radio.is_empty() && self.radio_start.elapsed() >= BLOCK_PERIOD {
+            self.close_radio();
+            due = true;
         }
-        if self.batch_start.elapsed() >= BLOCK_PERIOD {
+        if due {
             self.send_batch();
         }
     }
@@ -726,9 +741,9 @@ impl CollectorOutput {
     pub fn stop(&mut self) {
         let deadline = Instant::now() + STOP_TIMEOUT;
         self.stopping.store(true, Ordering::Relaxed);
-        self.send_block();
-        self.send_sampled();
-        self.send_radio();
+        self.close_block();
+        self.close_sampled();
+        self.close_radio();
         self.send_batch();
         let losses = self.losses();
         if !losses.is_empty() && !self.dead() && self.send_until(Msg::Records(losses), deadline) {
@@ -791,9 +806,9 @@ mod tests {
             (node.as_str(), token.as_str()),
             ("custom-2", "0123456789abcdef")
         );
-        // the events go in a batch, after the blocks
+        // the blocks join the batch of the events when they are closed
         assert_eq!(
-            records[3],
+            records[1],
             Record::Event {
                 sec: 11,
                 usec: 600,
@@ -802,7 +817,7 @@ mod tests {
             }
         );
         assert_eq!(
-            records[4],
+            records[2],
             Record::Sniffer {
                 sec: 11,
                 usec: 650,
@@ -814,7 +829,7 @@ mod tests {
             }
         );
         assert_eq!(
-            records[1],
+            records[3],
             Record::Consumption(ConsumptionBlock {
                 sec: 10,
                 usec: 999_000,
@@ -823,7 +838,7 @@ mod tests {
             })
         );
         assert_eq!(
-            records[2],
+            records[4],
             Record::Consumption(ConsumptionBlock {
                 sec: 11,
                 usec: 700,
@@ -1090,11 +1105,13 @@ mod tests {
         let mut out = CollectorOutput::start(&addr, "n", 0, "");
         for sec in 1..=3 {
             out.consumption(sec, 0, f64::NAN, f64::NAN, 0.5);
-            out.send_block();
+            out.close_block();
+            out.send_batch();
         }
         thread::sleep(Duration::from_millis(1800));
         out.consumption(4, 0, f64::NAN, f64::NAN, 0.5);
-        out.send_block();
+        out.close_block();
+        out.send_batch();
         thread::sleep(Duration::from_millis(2500));
         out.stop();
         let (first, second, third, fourth) = collector.join().unwrap();
@@ -1114,7 +1131,21 @@ mod tests {
         for i in 0..5000 {
             out.event(1, i, 1, "gpio0");
         }
-        // some batches, not one record of the queue an event
+        // some batches, not one place of the queue an event
+        assert_eq!(out.dropped, [0; 4]);
+        // nor a block, when each measure starts one: more of them than places
+        for i in 0..5000u32 {
+            out.sampled(&SampledMeasure {
+                sec: 1,
+                usec: i * 150,
+                period_ns: 100_000,
+                fields: protocol::CURRENT,
+                voltage: 3.0,
+                current: 0.5,
+                min: 0.5,
+                max: 0.5,
+            });
+        }
         assert_eq!(out.dropped, [0; 4]);
         out.dropped = [7, 0, 2, 0];
         assert_eq!(
