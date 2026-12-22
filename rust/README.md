@@ -17,6 +17,13 @@ outputs (OML files, JSON lines files, streaming socket):
   the USB reads: about 4.7 ms late on a Raspberry Pi 2 (not corrected, the
   delay depends on the gateway). With it, within a few us of the gateway
   clock.
+  D7 may be driven by a pulse per second instead (`--pps`), aligned with
+  the clock of the gateway (PTP): each edge is dated at the nearest whole
+  second. Its pulses must be high for 20 ms at least. The edges seen in
+  the 0.3 s after a power on of the DUT are not taken: D7 may go through a
+  level shifter it supplies. Without pulses for 10 s, an error line tells
+  that the samples are dated by the USB reads. A step of the clock of the
+  gateway changes the next dates at once, not the fit.
   A measure averaging several samples also carries their min and max
   (`power_min`, `power_max`, `current_min`, `current_max` in the JSON
   lines, not in OML), unless `-m 0` ends the `config_consumption_measure
@@ -58,3 +65,13 @@ PPK2 bench (sample rate, losses, dating), on a gateway with a PPK2:
     ppk2_bench stream <tty> [--mv N] [--secs S] [--pulse-line L] [--chip PATH]
 
 built with `cargo build --release --example ppk2_bench`.
+
+## Measures collector
+
+`-m <host:port> -n <node>`: the measures go to the measures collector of
+the site (protocol 2, `src/outputs/collector_protocol.rs`). The records it
+did not report as written to the files are kept (8 MB, then the queue of
+about a minute) and sent again after a broken connection or a restart of
+the collector; the gateway tries again each second, until the collector
+refuses the session. What had to be dropped is told by loss records, by
+stream.

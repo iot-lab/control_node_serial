@@ -11,14 +11,29 @@
 //!
 //! | Type | Payload |
 //! |------|---------|
-//! | 1 hello | version u8, stream period ms u32, node: len u8 + bytes, token: len u8 + bytes |
+//! | 1 hello | version u8, run u64, stream period ms u32, node: len u8 + bytes, token: len u8 + bytes |
 //! | 2 consumption | base sec u32, base usec u32, fields u8 (1 power, 2 voltage, 4 current), count u16, count x (dt us u32, one f32 a field) |
 //! | 3 radio | base sec u32, base usec u32, count u16, count x (dt us u32, channel u8, rssi i8) |
 //! | 4 event | sec u32, usec u32, value u32, name: len u8 + bytes |
-//! | 5 loss | samples u64 |
-//! | 6 end | (none): the collector flushes, closes the files, answers one byte 6 |
+//! | 5 loss | stream u8 (0 consumption, 1 radio, 2 event, 3 sniffer), measures u64 |
+//! | 6 end | (none): the collector flushes, closes the files, answers an end record |
 //! | 7 sniffer | sec u32, usec u32, channel u8, rssi i8, lqi u8, crc ok u8 (0, 1), length u8 |
 //! | 8 sampled consumption | base sec u32, base usec u32, period ns u64, fields u8 (1 power, 2 voltage, 4 current, 8 min and max), voltage f32, count u16, then count current f32, and with the bit 8 count min f32 and count max f32 |
+//!
+//! Answers of the collector, records too:
+//!
+//! | Type | Payload |
+//! |------|---------|
+//! | 9 welcome | records u64: records of the run already written, answer to the hello |
+//! | 10 written | records u64: records of the run written, about each second |
+//! | 11 refused | reason: len u8 + bytes: the session will never be accepted |
+//!
+//! The records after the hello are numbered from 1 in a run (one process
+//! of the gateway, `run` is random), over its connections. The gateway
+//! keeps the ones the collector did not report as written, and sends them
+//! again on its next connection, after the count of the welcome. A
+//! connection closed without a refused record is to be tried again: the
+//! collector restarts, or has too many connections.
 //!
 //! The sniffer records carry what the sniffer JSON lines file holds, one
 //! a packet; the packets themselves stay on the sniffer server of the
@@ -40,7 +55,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Largest payload accepted: a block of 65535 consumption measures
 pub const MAX_PAYLOAD: u32 = 9 + 2 + 65535 * 16;
 
@@ -52,6 +67,15 @@ pub const LOSS: u8 = 5;
 pub const END: u8 = 6;
 pub const SNIFFER: u8 = 7;
 pub const SAMPLED: u8 = 8;
+pub const WELCOME: u8 = 9;
+pub const WRITTEN: u8 = 10;
+pub const REFUSED: u8 = 11;
+
+/// Streams of the loss records
+pub const CONSUMPTION_STREAM: u8 = 0;
+pub const RADIO_STREAM: u8 = 1;
+pub const EVENT_STREAM: u8 = 2;
+pub const SNIFFER_STREAM: u8 = 3;
 
 pub const POWER: u8 = 1;
 pub const VOLTAGE: u8 = 2;
@@ -86,8 +110,9 @@ pub struct SampledBlock {
 impl SampledBlock {
     /// Time of measure `i`
     pub fn time(&self, i: usize) -> (u32, u32) {
-        let ns = i as u64 * self.period_ns;
-        let total = u64::from(self.usec) + (ns + 500) / 1000;
+        // saturating: the period comes from the network
+        let ns = (i as u64).saturating_mul(self.period_ns);
+        let total = u64::from(self.usec) + ns.saturating_add(500) / 1000;
         (
             self.sec.wrapping_add((total / 1_000_000) as u32),
             (total % 1_000_000) as u32,
@@ -136,6 +161,7 @@ fn put_f32s(out: &mut Vec<u8>, values: &[f32]) {
 pub enum Record {
     Hello {
         version: u8,
+        run: u64,
         stream_period_ms: u32,
         node: String,
         token: String,
@@ -153,8 +179,16 @@ pub enum Record {
         value: u32,
         name: String,
     },
-    Loss(u64),
+    /// Measures of a stream the gateway could not send
+    Loss {
+        stream: u8,
+        measures: u64,
+    },
     End,
+    /// Answers of the collector: records of the run written
+    Welcome(u64),
+    Written(u64),
+    Refused(String),
     Sniffer {
         sec: u32,
         usec: u32,
@@ -183,11 +217,13 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
     let kind = match record {
         Record::Hello {
             version,
+            run,
             stream_period_ms,
             node,
             token,
         } => {
             out.push(*version);
+            out.extend_from_slice(&run.to_le_bytes());
             out.extend_from_slice(&stream_period_ms.to_le_bytes());
             put_str(out, node);
             put_str(out, token);
@@ -247,11 +283,24 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
             put_str(out, name);
             EVENT
         }
-        Record::Loss(n) => {
-            out.extend_from_slice(&n.to_le_bytes());
+        Record::Loss { stream, measures } => {
+            out.push(*stream);
+            out.extend_from_slice(&measures.to_le_bytes());
             LOSS
         }
         Record::End => END,
+        Record::Welcome(n) => {
+            out.extend_from_slice(&n.to_le_bytes());
+            WELCOME
+        }
+        Record::Written(n) => {
+            out.extend_from_slice(&n.to_le_bytes());
+            WRITTEN
+        }
+        Record::Refused(reason) => {
+            put_str(out, reason);
+            REFUSED
+        }
         Record::Sniffer {
             sec,
             usec,
@@ -328,6 +377,7 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
     let record = match kind {
         HELLO => Record::Hello {
             version: p.u8()?,
+            run: p.u64()?,
             stream_period_ms: p.u32()?,
             node: p.string()?,
             token: p.string()?,
@@ -392,8 +442,17 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
             value: p.u32()?,
             name: p.string()?,
         },
-        LOSS => Record::Loss(p.u64()?),
+        LOSS => Record::Loss {
+            stream: match p.u8()? {
+                s if s <= SNIFFER_STREAM => s,
+                s => return Err(invalid(format!("loss of stream {s}"))),
+            },
+            measures: p.u64()?,
+        },
         END => Record::End,
+        WELCOME => Record::Welcome(p.u64()?),
+        WRITTEN => Record::Written(p.u64()?),
+        REFUSED => Record::Refused(p.string()?),
         SNIFFER => Record::Sniffer {
             sec: p.u32()?,
             usec: p.u32()?,
@@ -413,7 +472,9 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
     Ok(record)
 }
 
-/// Read the next record; None at the end of the stream between records
+/// Read the next record; None at the end of the stream between records.
+/// Err for a record cut or of an unknown type: a reader of files stops at
+/// the first one, and skips the others (BINARY.md)
 pub fn read_record(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<Record>> {
     let mut head = [0u8; 5];
     match r.read_exact(&mut head[..1]) {
@@ -454,6 +515,7 @@ mod tests {
         vec![
             Record::Hello {
                 version: VERSION,
+                run: 0x0123_4567_89ab_cdef,
                 stream_period_ms: 100,
                 node: "m3-1".into(),
                 token: "k3Y".into(),
@@ -477,7 +539,13 @@ mod tests {
                 value: 1,
                 name: "gpio3".into(),
             },
-            Record::Loss(1 << 40),
+            Record::Loss {
+                stream: EVENT_STREAM,
+                measures: 1 << 40,
+            },
+            Record::Welcome(3),
+            Record::Written(1 << 33),
+            Record::Refused("no session".into()),
             Record::Sniffer {
                 sec: 9,
                 usec: 10,
@@ -632,8 +700,9 @@ mod tests {
     #[test]
     fn malformed() {
         assert!(decode(EVENT, &[0; 3]).is_err());
-        assert!(decode(LOSS, &[0; 9]).is_err());
-        assert!(decode(9, &[]).is_err());
+        assert!(decode(LOSS, &[0; 8]).is_err());
+        assert!(decode(LOSS, &[4, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(decode(12, &[]).is_err());
         assert!(decode(SAMPLED, &[0; 22]).is_err());
         let mut short: &[u8] = &[HELLO, 10, 0, 0, 0, 1];
         assert!(read_record(&mut short, &mut Vec::new()).is_err());

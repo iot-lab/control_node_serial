@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpiocdev::line::Value;
 
-use super::clock::{SampleClock, split_time};
+use super::clock::{SampleClock, WallClock, split_time};
 use super::command::{self, Command, ConsumptionConfig, EVENT_LINES};
 use super::{Calibration, Mode, Ppk2, Sample};
 use crate::outputs::collector_protocol::{CURRENT, MINMAX, POWER, VOLTAGE};
@@ -28,7 +28,7 @@ use crate::print_error;
 
 const D7: u8 = 1 << 7;
 /// Pulses kept to date the D7 edges, in s
-const PULSE_KEEP_S: f64 = 5.0;
+const PULSE_KEEP: Duration = Duration::from_secs(5);
 /// Largest distance between a D7 edge and its pulse, in s
 const PULSE_MATCH_S: f64 = 0.3;
 /// Differences between the samples counted and the pulse times below this
@@ -41,6 +41,16 @@ const PULSE_HOLDOFF_SAMPLES: u64 = 50_000;
 /// The pulses are 100 ms high: D7 high for less than this is noise, not
 /// a pulse (seen on custom-2 at about 5 rises a second), in samples (20 ms)
 const PULSE_MIN_HIGH_SAMPLES: u64 = 2_000;
+/// D7 may go through a level shifter supplied by the DUT (open MCU
+/// gateway): powered on during a pulse, its rise is seen late. The rises
+/// this long after a power on are not taken, in samples (0.3 s, the pulses
+/// last up to 143 ms there)
+const POWER_ON_SAMPLES: u64 = 30_000;
+/// Samples in a row out of their order: the words are read shifted
+const MISALIGNED_SAMPLES: u32 = 32;
+/// D7 without pulses this long is reported, the samples being dated by the
+/// USB reads
+const NO_PULSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The PPK2 counter wraps at 64: it misses losses of whole multiples of
 /// 64 samples only, the others are counted already
 const COUNTER_WRAP: i64 = 64;
@@ -128,7 +138,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 pub const USAGE: &str = "usage: ppk2_control_node_serial -t <tty> [-c <oml config>] \
 [-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
-[--pulse-line <line> [--chip <gpiochip>]] [-m <host:port> [-n <name>]]";
+[--pulse-line <line> [--chip <gpiochip>] | --pps] [-m <host:port> [-n <name>]]";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -140,6 +150,9 @@ pub struct Args {
     pub debug: bool,
     pub mv: u16,
     pub pulse_line: Option<u32>,
+    /// D7 driven by a pulse per second aligned with the clock of the
+    /// gateway (PTP), not by this program
+    pub pps: bool,
     pub chip: String,
     pub collector: Option<String>,
     pub node: Option<String>,
@@ -155,6 +168,7 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         debug: false,
         mv: 3000,
         pulse_line: None,
+        pps: false,
         chip: "/dev/gpiochip0".into(),
         collector: None,
         node: None,
@@ -189,6 +203,7 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "--pulse-line" => {
                 args.pulse_line = Some(value()?.parse().map_err(|e| format!("--pulse-line: {e}"))?)
             }
+            "--pps" => args.pps = true,
             "--chip" => args.chip = value()?,
             "-m" | "--collector" => args.collector = Some(value()?),
             "-n" | "--node" => args.node = Some(value()?),
@@ -198,14 +213,10 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
     if args.tty.is_empty() {
         return Err(USAGE.into());
     }
+    if args.pps && args.pulse_line.is_some() {
+        return Err(format!("--pps: not with --pulse-line\n{USAGE}"));
+    }
     Ok(args)
-}
-
-fn now_s() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
 }
 
 fn error(msg: &str) {
@@ -213,8 +224,8 @@ fn error(msg: &str) {
 }
 
 /// Set the pulse line at each second of the gateway clock, 100 ms high;
-/// the wall time of each rising edge goes to `pulses`
-fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<f64>>>) {
+/// the time of each rising edge (monotonic) goes to `pulses`
+fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<Instant>>>) {
     let req = match gpiocdev::Request::builder()
         .on_chip(&chip)
         .with_consumer("control_node_serial")
@@ -229,15 +240,17 @@ fn pulse_thread(chip: String, line: u32, pulses: Arc<Mutex<VecDeque<f64>>>) {
         }
     };
     while !STOP.load(Ordering::Relaxed) {
-        let now = now_s();
-        thread::sleep(Duration::from_secs_f64(now.floor() + 1.0 - now));
-        let before = now_s();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        thread::sleep(Duration::from_secs(1) - Duration::from_nanos(now.subsec_nanos().into()));
+        let before = Instant::now();
         let _ = req.set_lone_value(Value::Active);
-        let after = now_s();
+        let took = before.elapsed();
         {
             let mut queue = pulses.lock().unwrap();
-            queue.push_back((before + after) / 2.0);
-            while queue.front().is_some_and(|t| *t < after - PULSE_KEEP_S) {
+            queue.push_back(before + took / 2);
+            while queue.front().is_some_and(|t| t.elapsed() > PULSE_KEEP) {
                 queue.pop_front();
             }
         }
@@ -275,13 +288,32 @@ struct Averager {
     max: f64,
 }
 
+/// What drives D7, once a second
+enum Pulses {
+    /// This program: times of the edges
+    Line(Arc<Mutex<VecDeque<Instant>>>),
+    /// A PPS aligned with the clock of the gateway: the whole seconds
+    Pps,
+}
+
 struct Measuring {
     ppk: Ppk2,
     cal: Calibration,
     mv: u16,
     outputs: Outputs,
     clock: SampleClock,
-    pulses: Option<Arc<Mutex<VecDeque<f64>>>>,
+    wall: WallClock,
+    pulses: Option<Pulses>,
+    /// Rises of D7 before this sample are not taken (DUT powered on)
+    pulses_from: u64,
+    /// The DUT is powered
+    powered: bool,
+    /// Last pulse taken, or last time none was expected
+    last_pulse: Instant,
+    pulses_missing: bool,
+    /// Samples in a row out of their order, index of the first one
+    out_of_order: u32,
+    in_order: u64,
     averager: Option<Averager>,
     gpio_mask: u8,
     index: u64,
@@ -304,7 +336,13 @@ fn sec_usec(time: f64) -> (u32, u32) {
 impl Measuring {
     fn apply(&mut self, cmd: Command) -> io::Result<()> {
         match cmd {
-            Command::Power(on) => self.ppk.set_dut_power(on)?,
+            Command::Power(on) => {
+                self.ppk.set_dut_power(on)?;
+                if on && !self.powered {
+                    self.powered_on();
+                }
+                self.powered = on;
+            }
             Command::Consumption(config) => {
                 self.averager = config.map(|config| Averager {
                     config,
@@ -335,8 +373,68 @@ impl Measuring {
         }
     }
 
+    /// The first pulse may be cut: seen late, when the level shifter of D7
+    /// is supplied by the DUT
+    fn powered_on(&mut self) {
+        // the samples before it, still to be read, count too
+        self.pulses_from = self.index + POWER_ON_SAMPLES;
+        self.powered = true;
+        self.last_pulse = Instant::now();
+    }
+
+    /// Wall time of a sample
     fn time(&self, index: u64) -> f64 {
-        self.clock.time(index).unwrap_or_else(now_s)
+        let time = self.clock.time(index).unwrap_or_else(|| self.wall.now());
+        self.wall.wall(time)
+    }
+
+    /// Step of the wall clock: the next samples are dated with the new one
+    fn check_wall_clock(&mut self) {
+        if let Some(step) = self.wall.step() {
+            error(&format!(
+                "clock of the gateway stepped by {step:.6} s, dates of the measures too"
+            ));
+        }
+    }
+
+    /// Pulses expected on D7 and not seen, or seen again
+    fn check_pulses(&mut self) {
+        if self.pulses.is_none() || !self.powered {
+            return;
+        }
+        let missing = self.last_pulse.elapsed() >= NO_PULSE_TIMEOUT;
+        if missing != self.pulses_missing {
+            self.pulses_missing = missing;
+            error(if missing {
+                "D7: no pulse for 10 s, samples dated by the USB reads, some ms late"
+            } else {
+                "D7: pulses again"
+            });
+        }
+    }
+
+    /// The samples of `data`, the bytes used returned: the last one may be
+    /// cut. Bytes lost by the USB stack shift the words read: seen by the
+    /// counter, a byte is skipped until the samples are in order again.
+    fn samples(&mut self, data: &[u8]) -> usize {
+        let mut pos = 0;
+        while let Some(word) = data[pos..].first_chunk::<4>() {
+            if self.out_of_order == 0 {
+                self.in_order = self.index;
+            }
+            self.sample(Sample::decode(u32::from_le_bytes(*word)));
+            pos += 4;
+            if self.out_of_order >= MISALIGNED_SAMPLES {
+                error("PPK2 samples out of order, looking for their start again");
+                // the losses counted meanwhile are not ones
+                self.lost -= (self.index - self.in_order).saturating_sub(MISALIGNED_SAMPLES.into());
+                self.index = self.in_order + u64::from(MISALIGNED_SAMPLES);
+                self.out_of_order = 0;
+                self.prev_counter = None;
+                pos = (pos + 1).min(data.len());
+            }
+        }
+        pos
     }
 
     fn sample(&mut self, sample: Sample) {
@@ -347,6 +445,9 @@ impl Measuring {
                 let missing = (delta + 63) % 64;
                 self.lost += missing;
                 self.index += missing;
+                self.out_of_order += 1;
+            } else {
+                self.out_of_order = 0;
             }
         }
         self.prev_counter = Some(sample.counter);
@@ -357,6 +458,7 @@ impl Measuring {
             let changed = prev ^ sample.logic;
             if changed & D7 != 0
                 && let Some(rise) = self.rises.edge(index, sample.logic & D7 != 0)
+                && rise >= self.pulses_from
             {
                 self.d7_rise(rise);
             }
@@ -444,19 +546,23 @@ impl Measuring {
     /// since the last pulse, and could pick no pulse or the previous one
     fn d7_rise(&mut self, index: u64) {
         let Some(pulses) = &self.pulses else { return };
-        let estimate = self
-            .clock
-            .arrival_time(index)
-            .unwrap_or_else(|| self.time(index));
-        let found = pulses
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .min_by(|a, b| (a - estimate).abs().total_cmp(&(b - estimate).abs()));
+        let estimate = match (self.clock.arrival_time(index), self.clock.time(index)) {
+            (Some(t), _) | (None, Some(t)) => t,
+            (None, None) => return,
+        };
+        let found = match pulses {
+            Pulses::Line(times) => times
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|t| self.wall.at(*t))
+                .min_by(|a, b| (a - estimate).abs().total_cmp(&(b - estimate).abs())),
+            Pulses::Pps => Some(self.wall.nearest_second(estimate)),
+        };
         let Some(time) = found.filter(|t| (t - estimate).abs() < PULSE_MATCH_S) else {
             return;
         };
+        self.last_pulse = Instant::now();
         // The PPK2 counter misses losses of whole multiples of 64 samples:
         // the count between pulses gives them. Missing samples move the
         // next ones forward; repeated ones can't be told from the others,
@@ -513,12 +619,13 @@ pub fn run(args: Args) -> Result<(), String> {
         let node = args.node.clone().unwrap_or_else(crate::hostname);
         outputs.add_collector(addr, &node, args.stream_period_ms);
     }
-    let pulses = args.pulse_line.map(|line| {
+    let line = args.pulse_line.map(|line| {
         let pulses = Arc::new(Mutex::new(VecDeque::new()));
         let (chip, queue) = (args.chip.clone(), pulses.clone());
         thread::spawn(move || pulse_thread(chip, line, queue));
-        pulses
+        Pulses::Line(pulses)
     });
+    let pulses = if args.pps { Some(Pulses::Pps) } else { line };
     let commands = stdin_thread();
 
     let mut m = Measuring {
@@ -527,7 +634,14 @@ pub fn run(args: Args) -> Result<(), String> {
         mv: args.mv,
         outputs,
         clock: SampleClock::new(),
+        wall: WallClock::new(),
         pulses,
+        pulses_from: 0,
+        powered: false,
+        last_pulse: Instant::now(),
+        pulses_missing: false,
+        out_of_order: 0,
+        in_order: 0,
         averager: None,
         gpio_mask: 0,
         index: 0,
@@ -567,14 +681,14 @@ pub fn run(args: Args) -> Result<(), String> {
             continue;
         }
         last_data = Instant::now();
-        let arrival = now_s();
+        let arrival = m.wall.now();
+        m.check_wall_clock();
         pending.extend_from_slice(&buf[..n]);
-        let whole = pending.len() / 4 * 4;
-        m.clock.add_arrival(m.index + (whole / 4) as u64, arrival);
-        for chunk in pending[..whole].as_chunks::<4>().0 {
-            m.sample(Sample::decode(u32::from_le_bytes(*chunk)));
-        }
-        pending.drain(..whole);
+        m.clock
+            .add_arrival(m.index + (pending.len() / 4) as u64, arrival);
+        let used = m.samples(&pending);
+        pending.drain(..used);
+        m.check_pulses();
         m.outputs.tick();
         if last_loss_report.elapsed() >= LOSS_REPORT_PERIOD {
             m.report_losses();
@@ -661,7 +775,8 @@ mod tests {
         let a = p(&["-t", "/dev/x", "--collector", "site:30150", "--node", "c"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30150"));
         for bad in [
-            &["-j", "x.jsonl"][..],
+            &["-t", "/dev/x", "--pps", "--pulse-line", "17"][..],
+            &["-j", "x.jsonl"],
             &["-t", "/dev/x", "-j", "other=x"],
             &["-t", "/dev/x", "-p", "0"],
             &["-t", "/dev/x", "--mv"],
@@ -711,6 +826,165 @@ mod tests {
         assert_eq!(f.edge(101_000, true), None);
         assert_eq!(f.edge(111_000, false), Some(101_000));
         assert_eq!(f.ignored, 2);
+    }
+
+    /// A PPK2 that sends 1 mA a unit of ADC, its outputs in `path`
+    fn measuring(pulses: Option<Pulses>, path: &std::path::Path) -> Measuring {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let json = [Some(path.to_str().unwrap().to_string()), None, None, None];
+        let mut m = Measuring {
+            ppk: Ppk2 {
+                port: crate::ppk2::Transport::Serial(file),
+            },
+            cal: Calibration {
+                r: [1.8 / 163_840.0 * 4000.0; 5],
+                gs: [0.0; 5],
+                gi: [1.0; 5],
+                o: [0.0; 5],
+                s: [0.0; 5],
+                i: [0.0; 5],
+                ug: [1.0; 5],
+            },
+            mv: 3000,
+            outputs: Outputs::start(false, None, &json, None, 0).unwrap(),
+            clock: SampleClock::new(),
+            wall: WallClock::new(),
+            pulses,
+            pulses_from: 0,
+            powered: true,
+            last_pulse: Instant::now(),
+            pulses_missing: false,
+            out_of_order: 0,
+            in_order: 0,
+            averager: None,
+            gpio_mask: 0,
+            index: 0,
+            prev_counter: None,
+            prev_logic: None,
+            lost: 0,
+            unreported_missing: 0,
+            unreported_repeated: 0,
+            unreported_mismatches: 0,
+            rises: RiseFilter::default(),
+        };
+        let start = command::parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 10 -a 1");
+        let Ok(Command::Consumption(Some(config))) = start else {
+            panic!()
+        };
+        m.apply(Command::Consumption(Some(config))).unwrap();
+        m
+    }
+
+    /// Word of sample `n`: its counter, an ADC value, D7
+    fn word(n: u64, adc: u32, d7: bool) -> [u8; 4] {
+        let logic = if d7 { 0x80 } else { 0 };
+        (adc | ((n as u32 & 0x3f) << 18) | (logic << 24)).to_le_bytes()
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ppk2-{name}-{}.jsonl", std::process::id()))
+    }
+
+    #[test]
+    fn realigned_after_lost_bytes() {
+        let path = temp("align");
+        let mut m = measuring(None, &path);
+        let mut data = Vec::new();
+        for n in 0..4000u64 {
+            data.extend_from_slice(&word(n, 5, false));
+            if n == 1000 {
+                // three bytes of the next word lost
+                data.extend_from_slice(&word(n + 1, 5, false)[3..]);
+            }
+        }
+        // in reads of any size
+        let mut pending = Vec::new();
+        for chunk in data.chunks(97) {
+            pending.extend_from_slice(chunk);
+            let used = m.samples(&pending);
+            pending.drain(..used);
+        }
+        m.outputs.stop();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let good = |l: &&str| l.contains("\"current\":0.00499") || l.contains("\"current\":0.005");
+        let tail = text.lines().rev().take_while(good).count();
+        assert!(tail > 2700, "in order again: {tail}");
+        // the samples read shifted don't move the next ones
+        assert!(m.index.abs_diff(4000) < 200, "{}", m.index);
+        assert!(m.lost < 64, "{}", m.lost);
+    }
+
+    /// Samples from `from` to `to`, the clock advanced as if they came in
+    /// time, D7 high in the ranges given
+    fn feed(m: &mut Measuring, t0: f64, from: u64, to: u64, high: &[(u64, u64)]) {
+        let mut n = from;
+        while n < to {
+            let end = (n + 4096).min(to);
+            let mut data = Vec::new();
+            for k in n..end {
+                let d7 = high.iter().any(|(a, b)| (*a..*b).contains(&k));
+                data.extend_from_slice(&word(k, 5, d7));
+            }
+            // read 4.7 ms late
+            m.clock.add_arrival(end, t0 + end as f64 * 10e-6 + 0.0047);
+            assert_eq!(m.samples(&data), data.len());
+            n = end;
+        }
+    }
+
+    #[test]
+    fn pps_dated_at_the_whole_second() {
+        let path = temp("pps");
+        let mut m = measuring(Some(Pulses::Pps), &path);
+        // sample 0 at 0.7 s of a second
+        let t0 = m.wall.nearest_second(100.0) - 0.3;
+        // edges 3 us after the sample before, 54 to 143 ms high
+        let edge = |k: u64| 30_000 + k * 100_000 + 1;
+        let high: Vec<_> = (0..5)
+            .map(|k| (edge(k), edge(k) + 5_400 + k * 2_000))
+            .collect();
+        feed(&mut m, t0, 0, 480_000, &high);
+        assert!(m.clock.pulse_locked(480_000));
+        let t = m.time(480_000);
+        let want = m.wall.wall(t0 + 4.8);
+        assert!((t - want).abs() < 6e-6, "{} us", (t - want) * 1e6);
+        assert_eq!(m.unreported_mismatches + m.unreported_repeated, 0);
+        // the wall clock stepped: the next dates follow, the fit is kept
+        let before = m.time(480_000);
+        m.wall.shift(-2.0);
+        assert!((m.time(480_000) - before + 2.0).abs() < 1e-5);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn powered_on_during_a_pulse() {
+        let path = temp("power");
+        let mut m = measuring(Some(Pulses::Pps), &path);
+        let t0 = m.wall.nearest_second(100.0);
+        // pulses at 1 and 2 s, off at 2.5 s, on at 4.05 s in the pulse of
+        // 4 s, seen 50 ms late; then 5 s
+        feed(
+            &mut m,
+            t0,
+            0,
+            250_000,
+            &[(100_000, 110_000), (200_000, 210_000)],
+        );
+        m.powered = false;
+        feed(&mut m, t0, 250_000, 404_000, &[]);
+        m.powered_on();
+        feed(
+            &mut m,
+            t0,
+            404_000,
+            560_000,
+            &[(405_000, 410_000), (500_000, 510_000)],
+        );
+        assert_eq!(m.unreported_mismatches + m.unreported_repeated, 0);
+        assert_eq!(m.lost, 0);
+        assert!((m.time(560_000) - m.wall.wall(t0 + 5.6)).abs() < 1e-5);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

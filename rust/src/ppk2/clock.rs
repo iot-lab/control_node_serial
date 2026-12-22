@@ -13,8 +13,14 @@
 //! the samples are dated about 4.7 ms late (same test, almost constant,
 //! 4.5 us deviation). This delay is documented, not corrected: it depends
 //! on the gateway, its kernel and its USB load.
+//!
+//! The anchors are in monotonic time (CLOCK_MONOTONIC): a step of the wall
+//! clock of the gateway (NTP or PTP) does not touch the fits, the dates of
+//! the samples follow it at once (`WallClock`). The adjustments of the rate
+//! of the clock apply to both.
 
 use std::collections::VecDeque;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Nominal sample period of the PPK2, in seconds
 pub const SAMPLE_PERIOD_S: f64 = 10e-6;
@@ -31,6 +37,89 @@ const PULSE_VALID_SAMPLES: f64 = 500_000.0;
 const MAX_PERIOD_ERROR: f64 = 200e-6;
 /// Pulses further apart than this are not compared, in seconds
 const MAX_PULSE_GAP_S: f64 = 10.0;
+
+/// Changes of the offset between the wall clock and the monotonic one below
+/// this are the reading error, not steps, in seconds
+const MIN_STEP_S: f64 = 200e-6;
+
+/// Wall clock of the gateway from the monotonic one
+pub struct WallClock {
+    start: Instant,
+    /// Wall time at monotonic time 0
+    offset: f64,
+}
+
+impl WallClock {
+    pub fn new() -> Self {
+        let start = Instant::now();
+        WallClock {
+            start,
+            offset: Self::measure(start),
+        }
+    }
+
+    /// Offset read between two readings of the monotonic clock, the
+    /// closest ones of a few tries
+    fn measure(start: Instant) -> f64 {
+        let mut best = (f64::INFINITY, 0.0);
+        for _ in 0..5 {
+            let before = start.elapsed().as_secs_f64();
+            let wall = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let after = start.elapsed().as_secs_f64();
+            if after - before < best.0 {
+                best = (after - before, wall - (before + after) / 2.0);
+            }
+        }
+        best.1
+    }
+
+    /// Seconds of the monotonic clock
+    pub fn now(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+
+    /// `t` in seconds of the monotonic clock
+    pub fn at(&self, t: Instant) -> f64 {
+        t.saturating_duration_since(self.start).as_secs_f64()
+    }
+
+    pub fn wall(&self, time: f64) -> f64 {
+        time + self.offset
+    }
+
+    /// The step of the wall clock since the last call, if any
+    pub fn step(&mut self) -> Option<f64> {
+        self.moved(Self::measure(self.start))
+    }
+
+    fn moved(&mut self, offset: f64) -> Option<f64> {
+        let step = offset - self.offset;
+        if step.abs() < MIN_STEP_S {
+            return None;
+        }
+        self.offset = offset;
+        Some(step)
+    }
+
+    #[cfg(test)]
+    pub fn shift(&mut self, step: f64) {
+        self.offset += step;
+    }
+
+    /// Monotonic time of the whole second the closest to `time`
+    pub fn nearest_second(&self, time: f64) -> f64 {
+        self.wall(time).round() - self.offset
+    }
+}
+
+impl Default for WallClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Least squares line y = a + b x
 pub fn fit(points: &VecDeque<(f64, f64)>) -> Option<(f64, f64)> {
@@ -79,9 +168,11 @@ impl SampleClock {
         self.arrival_fit = fit(&self.arrivals);
     }
 
-    /// Sample `index` is the rising edge of D7 set at `time`
+    /// Sample `index` is the first one with D7 high, set at `time`: the edge
+    /// is between it and the sample before, half a period earlier on
+    /// average
     pub fn add_pulse(&mut self, index: u64, time: f64) {
-        self.pulses.push_back((index as f64, time));
+        self.pulses.push_back((index as f64 - 0.5, time));
         if self.pulses.len() > MAX_PULSES {
             self.pulses.pop_front();
         }
@@ -99,7 +190,7 @@ impl SampleClock {
         if !(0.0..MAX_PULSE_GAP_S).contains(&dt) {
             return None;
         }
-        Some((dt / SAMPLE_PERIOD_S).round() as i64 - (index as f64 - i0) as i64)
+        Some((dt / SAMPLE_PERIOD_S).round() as i64 - (index as f64 - 0.5 - i0) as i64)
     }
 
     /// Forget the pulse anchors: the samples before them are not counted
@@ -255,8 +346,23 @@ mod tests {
         clock.add_pulse(100_000, t0);
         clock.add_pulse(200_000, t0 + 1.0);
         clock.add_arrival(300_000, t0 + 2.41 + 0.002);
-        assert!((clock.time(299_000).unwrap() - (t0 + 1.99)).abs() < 1e-6);
+        // half a sample: the edge is before the first sample that sees it
+        assert!((clock.time(299_000).unwrap() - (t0 + 1.990_005)).abs() < 1e-6);
         assert!((clock.arrival_time(299_000).unwrap() - (t0 + 2.402)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steps_of_the_wall_clock() {
+        let mut wall = WallClock::new();
+        assert_eq!(wall.step(), None);
+        let offset = wall.offset;
+        // 8 months, or a second back: the monotonic time has not moved
+        assert_eq!(wall.moved(offset - 2.0), Some(-2.0));
+        assert_eq!(wall.moved(offset - 2.0 + 20e-6), None);
+        assert_eq!(wall.wall(10.0), offset - 2.0 + 10.0);
+        wall.moved(1_800_000_000.25);
+        assert!((wall.nearest_second(9.755) - 9.75).abs() < 1e-6);
+        assert!((wall.nearest_second(9.745) - 9.75).abs() < 1e-6);
     }
 
     #[test]
