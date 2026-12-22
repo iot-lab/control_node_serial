@@ -19,10 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpiocdev::line::Value;
 
 use super::clock::{SampleClock, split_time};
-use super::command::{self, Command, ConsumptionConfig, EVENT_LINES};
+use super::command::{self, Command, ConsumptionConfig, EVENT_LINES, SAMPLE_PERIOD_US};
 use super::{Calibration, Mode, Ppk2, Sample};
-use crate::outputs::Outputs;
+use crate::outputs::collector_protocol::{CURRENT, MINMAX, POWER, VOLTAGE};
 use crate::outputs::json::stream_from_name;
+use crate::outputs::{Outputs, SampledMeasure};
 use crate::print_error;
 
 const D7: u8 = 1 << 7;
@@ -270,6 +271,8 @@ struct Averager {
     first: u64,
     count: u32,
     sum: f64,
+    min: f64,
+    max: f64,
 }
 
 struct Measuring {
@@ -308,6 +311,8 @@ impl Measuring {
                     first: 0,
                     count: 0,
                     sum: 0.0,
+                    min: f64::INFINITY,
+                    max: f64::NEG_INFINITY,
                 });
             }
             Command::Gpio(mask) => self.gpio_mask = mask,
@@ -374,29 +379,48 @@ impl Measuring {
         if avg.count == 0 {
             avg.first = index;
         }
-        avg.sum += self.cal.current(&sample, self.mv);
+        let current = self.cal.current(&sample, self.mv);
+        avg.sum += current;
+        avg.min = avg.min.min(current);
+        avg.max = avg.max.max(current);
         avg.count += 1;
         if avg.count < avg.config.samples {
             return;
         }
-        let current = avg.sum / f64::from(avg.count);
+        let mean = avg.sum / f64::from(avg.count);
+        let (min, max) = (avg.min, avg.max);
         let (first, config) = (avg.first, avg.config.clone());
         avg.count = 0;
         avg.sum = 0.0;
-        let voltage = f64::from(self.mv) / 1000.0;
-        // values not measured are NaN, left out of the outputs as on the
-        // IoT-LAB control node
-        // and rounded to f32 as the M3 control node values, so that the
-        // files are the same written here or by the measures collector
-        let pick = |on: bool, v: f64| if on { f64::from(v as f32) } else { f64::NAN };
+        avg.min = f64::INFINITY;
+        avg.max = f64::NEG_INFINITY;
+        let samples = u64::from(config.samples);
+        // period of the measures on the clock of the PPK2 as dated; the
+        // nominal one before the first anchor
+        let period_s = match (self.clock.time(first), self.clock.time(first + samples)) {
+            (Some(a), Some(b)) => b - a,
+            _ => samples as f64 * f64::from(SAMPLE_PERIOD_US) * 1e-6,
+        };
+        let fields = [
+            (config.power, POWER),
+            (config.voltage, VOLTAGE),
+            (config.current, CURRENT),
+            (config.minmax && config.samples > 1, MINMAX),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |m, (_, bit)| m | bit);
         let (sec, usec) = sec_usec(self.time(first));
-        self.outputs.consumption(
+        self.outputs.sampled(&SampledMeasure {
             sec,
             usec,
-            pick(config.power, current * voltage),
-            pick(config.voltage, voltage),
-            pick(config.current, current),
-        );
+            period_ns: (period_s * 1e9).round().max(0.0) as u64,
+            fields,
+            voltage: (f64::from(self.mv) / 1000.0) as f32,
+            current: mean as f32,
+            min: min as f32,
+            max: max as f32,
+        });
     }
 
     /// Losses of the USB stream seen since the last report

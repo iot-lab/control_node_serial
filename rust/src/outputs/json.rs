@@ -105,10 +105,28 @@ impl Line {
 }
 
 pub fn format_consumption(stream_key: bool, sec: u32, usec: u32, p: f64, v: f64, c: f64) -> String {
+    format_consumption_min_max(stream_key, sec, usec, [p, v, c], [f64::NAN; 4])
+}
+
+/// `v` power, voltage, current; `mm` power min and max, current min and
+/// max (PPK2 measures of several samples), NaN when not measured
+pub fn format_consumption_min_max(
+    stream_key: bool,
+    sec: u32,
+    usec: u32,
+    v: [f64; 3],
+    mm: [f64; 4],
+) -> String {
     let mut l = Line::begin(stream_key, CONSUMPTION, sec, usec);
-    l.double("power", p);
-    l.double("voltage", v);
-    l.double("current", c);
+    l.double("power", v[0]);
+    l.double("voltage", v[1]);
+    l.double("current", v[2]);
+    for (key, x) in ["power_min", "power_max", "current_min", "current_max"]
+        .into_iter()
+        .zip(mm)
+    {
+        l.double(key, x);
+    }
     l.end()
 }
 
@@ -374,19 +392,25 @@ impl JsonOutputs {
     }
 
     pub fn consumption(&mut self, sec: u32, usec: u32, p: f64, v: f64, c: f64) {
+        self.consumption_min_max(sec, usec, [p, v, c], [f64::NAN; 4]);
+    }
+
+    /// Consumption with the min and max of a PPK2 measure (not in the
+    /// streamed windows, means only)
+    pub fn consumption_min_max(&mut self, sec: u32, usec: u32, v: [f64; 3], mm: [f64; 4]) {
         let file_line = if self.has_file(CONSUMPTION) {
-            format_consumption(false, sec, usec, p, v, c)
+            format_consumption_min_max(false, sec, usec, v, mm)
         } else {
             String::new()
         };
         let stream_line = if self.streaming() && self.period_us == 0 {
-            format_consumption(true, sec, usec, p, v, c)
+            format_consumption_min_max(true, sec, usec, v, mm)
         } else {
             String::new()
         };
         self.output(CONSUMPTION, &file_line, &stream_line);
         if self.streaming() && self.period_us != 0 {
-            self.stream_window(sec, usec, [p, v, c]);
+            self.stream_window(sec, usec, v);
         }
     }
 
@@ -519,6 +543,15 @@ mod tests {
         assert_eq!(
             format_consumption(false, 1, 2, f64::NAN, f64::NAN, f64::NAN),
             "{\"timestamp_s\":1,\"timestamp_us\":2}\n"
+        );
+    }
+
+    #[test]
+    fn consumption_min_max_line() {
+        assert_eq!(
+            format_consumption_min_max(false, 1, 2, [1.0, 2.0, 0.5], [0.5, 2.0, 0.25, 1.0]),
+            "{\"timestamp_s\":1,\"timestamp_us\":2,\"power\":1,\"voltage\":2,\"current\":0.5,\
+             \"power_min\":0.5,\"power_max\":2,\"current_min\":0.25,\"current_max\":1}\n"
         );
     }
 

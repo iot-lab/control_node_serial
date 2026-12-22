@@ -17,6 +17,9 @@ pub struct ConsumptionConfig {
     pub current: bool,
     /// Samples averaged into one measure
     pub samples: u32,
+    /// Min and max of the samples of a measure sent with it (several
+    /// samples a measure only)
+    pub minmax: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,11 +58,21 @@ pub fn parse(line: &str) -> Result<Command, String> {
     }
 }
 
-/// `p <0|1> v <0|1> c <0|1> -p <period us> -a <average>`
+/// `p <0|1> v <0|1> c <0|1> -p <period us> -a <average> [-m <0|1>]`
 ///
 /// The measure lasts period x average, as on the M3, made of
-/// period x average / 10 us samples of the PPK2.
+/// period x average / 10 us samples of the PPK2. `-m` sends the min and
+/// max of these samples with each measure, on by default.
 fn parse_consumption(words: &[&str]) -> Option<ConsumptionConfig> {
+    let flag = |s: &str| match s {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    let (words, minmax) = match words {
+        [head @ .., "-m", m] => (head, flag(m)?),
+        _ => (words, true),
+    };
     let [
         p_key,
         p,
@@ -78,11 +91,6 @@ fn parse_consumption(words: &[&str]) -> Option<ConsumptionConfig> {
     if (*p_key, *v_key, *c_key, *period_key, *average_key) != ("p", "v", "c", "-p", "-a") {
         return None;
     }
-    let flag = |s: &str| match s {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    };
     let period: u32 = period.parse().ok()?;
     let average: u32 = average.parse().ok()?;
     let samples = (period.checked_mul(average)? / SAMPLE_PERIOD_US).max(1);
@@ -91,6 +99,7 @@ fn parse_consumption(words: &[&str]) -> Option<ConsumptionConfig> {
         voltage: flag(v)?,
         current: flag(c)?,
         samples,
+        minmax,
     })
 }
 
@@ -127,8 +136,17 @@ mod tests {
                 voltage: false,
                 current: true,
                 samples: 440,
+                minmax: true,
             })))
         );
+        match parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1 -m 0") {
+            Ok(Command::Consumption(Some(c))) => assert!(!c.minmax && c.samples == 10),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1 -m 2").is_err()
+        );
+        assert!(parse("config_consumption_measure start 3.3V p 0 v 0 c 1 -p 100 -a 1 -m").is_err());
         assert_eq!(
             parse("config_consumption_measure stop"),
             Ok(Command::Consumption(None))

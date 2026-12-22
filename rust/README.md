@@ -17,6 +17,12 @@ outputs (OML files, JSON lines files, streaming socket):
   the USB reads: about 4.7 ms late on a Raspberry Pi 2 (not corrected, the
   delay depends on the gateway). With it, within a few us of the gateway
   clock.
+  A measure averaging several samples also carries their min and max
+  (`power_min`, `power_max`, `current_min`, `current_max` in the JSON
+  lines, not in OML), unless `-m 0` ends the `config_consumption_measure
+  start` command. The measures go to the measures collector as sampled
+  consumption blocks (record type 8): the current only, the voltage once
+  a block, times implicit from the period.
 
     cargo build --release
     cargo test

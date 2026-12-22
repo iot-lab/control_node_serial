@@ -18,6 +18,7 @@
 //! | 5 loss | samples u64 |
 //! | 6 end | (none): the collector flushes, closes the files, answers one byte 6 |
 //! | 7 sniffer | sec u32, usec u32, channel u8, rssi i8, lqi u8, crc ok u8 (0, 1), length u8 |
+//! | 8 sampled consumption | base sec u32, base usec u32, period ns u64, fields u8 (1 power, 2 voltage, 4 current, 8 min and max), voltage f32, count u16, then count current f32, and with the bit 8 count min f32 and count max f32, each array byte shuffled |
 //!
 //! The sniffer records carry what the sniffer JSON lines file holds, one
 //! a packet; the packets themselves stay on the sniffer server of the
@@ -25,6 +26,16 @@
 //!
 //! A measure of a block is dated base + dt: blocks of 100 ms of measures
 //! cost 4 bytes of time and 4 bytes a value a measure.
+//!
+//! A sampled consumption block (PPK2) holds measures at a fixed period:
+//! measure i is dated base + i x period, rounded to the us. The voltage is
+//! the same for the block (the supply setpoint), the current is the only
+//! value sent a measure: power and voltage are computed by the reader for
+//! the fields asked. Min and max are those of the current samples
+//! averaged into a measure. Each f32 array is byte shuffled (the first
+//! bytes of all values, then the second bytes...): 4 bytes a measure,
+//! about 2.5 once compressed with zstd, against 9.5 for a type 2 block
+//! with the three values.
 //!
 //! The token of the hello is the one the site manager gave the gateway
 //! and the collector for the experiment of the node (empty on a bench).
@@ -42,10 +53,13 @@ pub const EVENT: u8 = 4;
 pub const LOSS: u8 = 5;
 pub const END: u8 = 6;
 pub const SNIFFER: u8 = 7;
+pub const SAMPLED: u8 = 8;
 
 pub const POWER: u8 = 1;
 pub const VOLTAGE: u8 = 2;
 pub const CURRENT: u8 = 4;
+/// Sampled consumption: min and max of the current samples of a measure
+pub const MINMAX: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsumptionBlock {
@@ -54,6 +68,83 @@ pub struct ConsumptionBlock {
     pub fields: u8,
     /// (dt us, values of the fields present, in power, voltage, current order)
     pub measures: Vec<(u32, Vec<f32>)>,
+}
+
+/// Consumption measures at a fixed period (type 8)
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledBlock {
+    pub sec: u32,
+    pub usec: u32,
+    pub period_ns: u64,
+    /// fields asked (POWER, VOLTAGE, CURRENT), MINMAX when min and max are sent
+    pub fields: u8,
+    pub voltage: f32,
+    pub current: Vec<f32>,
+    /// empty without MINMAX, as long as `current` with it
+    pub min: Vec<f32>,
+    pub max: Vec<f32>,
+}
+
+impl SampledBlock {
+    /// Time of measure `i`
+    pub fn time(&self, i: usize) -> (u32, u32) {
+        let ns = i as u64 * self.period_ns;
+        let total = u64::from(self.usec) + (ns + 500) / 1000;
+        (
+            self.sec.wrapping_add((total / 1_000_000) as u32),
+            (total % 1_000_000) as u32,
+        )
+    }
+
+    /// [power, voltage, current] of measure `i`, NaN for the fields not asked
+    pub fn values(&self, i: usize) -> [f64; 3] {
+        let v = f64::from(self.voltage);
+        let c = f64::from(self.current[i]);
+        pick(self.fields, [v * c, v, c])
+    }
+
+    /// [power min, power max, current min, current max] of measure `i`,
+    /// NaN without MINMAX or for the fields not asked
+    pub fn min_max(&self, i: usize) -> [f64; 4] {
+        if self.fields & MINMAX == 0 {
+            return [f64::NAN; 4];
+        }
+        let v = f64::from(self.voltage);
+        let (lo, hi) = (f64::from(self.min[i]), f64::from(self.max[i]));
+        let [p_lo, _, c_lo] = pick(self.fields, [v * lo, v, lo]);
+        let [p_hi, _, c_hi] = pick(self.fields, [v * hi, v, hi]);
+        [p_lo, p_hi, c_lo, c_hi]
+    }
+}
+
+/// Values rounded to f32 as the gateway values, NaN for the fields not asked
+fn pick(fields: u8, values: [f64; 3]) -> [f64; 3] {
+    let mut out = [f64::NAN; 3];
+    for (i, bit) in [POWER, VOLTAGE, CURRENT].into_iter().enumerate() {
+        if fields & bit != 0 {
+            out[i] = f64::from(values[i] as f32);
+        }
+    }
+    out
+}
+
+fn put_shuffled(out: &mut Vec<u8>, values: &[f32]) {
+    for byte in 0..4 {
+        out.extend(values.iter().map(|v| v.to_le_bytes()[byte]));
+    }
+}
+
+fn unshuffle(bytes: &[u8], count: usize) -> Vec<f32> {
+    (0..count)
+        .map(|i| {
+            f32::from_le_bytes([
+                bytes[i],
+                bytes[count + i],
+                bytes[2 * count + i],
+                bytes[3 * count + i],
+            ])
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +156,7 @@ pub enum Record {
         token: String,
     },
     Consumption(ConsumptionBlock),
+    Sampled(SampledBlock),
     Radio {
         sec: u32,
         usec: u32,
@@ -128,6 +220,20 @@ pub fn encode(record: &Record, out: &mut Vec<u8>) {
                 }
             }
             CONSUMPTION
+        }
+        Record::Sampled(b) => {
+            out.extend_from_slice(&b.sec.to_le_bytes());
+            out.extend_from_slice(&b.usec.to_le_bytes());
+            out.extend_from_slice(&b.period_ns.to_le_bytes());
+            out.push(b.fields);
+            out.extend_from_slice(&b.voltage.to_le_bytes());
+            out.extend_from_slice(&(b.current.len() as u16).to_le_bytes());
+            put_shuffled(out, &b.current);
+            if b.fields & MINMAX != 0 {
+                put_shuffled(out, &b.min);
+                put_shuffled(out, &b.max);
+            }
+            SAMPLED
         }
         Record::Radio {
             sec,
@@ -257,6 +363,30 @@ pub fn decode(kind: u8, data: &[u8]) -> io::Result<Record> {
                 measures,
             })
         }
+        SAMPLED => {
+            let (sec, usec, period_ns) = (p.u32()?, p.u32()?, p.u64()?);
+            let (fields, voltage) = (p.u8()?, p.f32()?);
+            let count = p.u16()? as usize;
+            let current = unshuffle(p.take(4 * count)?, count);
+            let (min, max) = if fields & MINMAX != 0 {
+                (
+                    unshuffle(p.take(4 * count)?, count),
+                    unshuffle(p.take(4 * count)?, count),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            Record::Sampled(SampledBlock {
+                sec,
+                usec,
+                period_ns,
+                fields,
+                voltage,
+                current,
+                min,
+                max,
+            })
+        }
         RADIO => {
             let (sec, usec) = (p.u32()?, p.u32()?);
             let count = p.u16()? as usize;
@@ -348,6 +478,8 @@ mod tests {
                 fields: POWER | CURRENT,
                 measures: vec![(0, vec![0.1, 0.03]), (560, vec![0.2, f32::NAN])],
             }),
+            Record::Sampled(sampled(POWER | CURRENT | MINMAX)),
+            Record::Sampled(sampled(VOLTAGE)),
             Record::Radio {
                 sec: 5,
                 usec: 6,
@@ -371,6 +503,89 @@ mod tests {
             },
             Record::End,
         ]
+    }
+
+    fn sampled(fields: u8) -> SampledBlock {
+        let minmax = fields & MINMAX != 0;
+        SampledBlock {
+            sec: 1797633824,
+            usec: 999_990,
+            period_ns: 99_999_700,
+            fields,
+            voltage: 3.0,
+            current: vec![0.001, 0.25, f32::NAN],
+            min: if minmax {
+                vec![0.0005, 0.2, 0.1]
+            } else {
+                vec![]
+            },
+            max: if minmax {
+                vec![0.002, 0.3, 0.4]
+            } else {
+                vec![]
+            },
+        }
+    }
+
+    #[test]
+    fn sampled_layout_shuffled() {
+        let mut out = Vec::new();
+        let mut b = sampled(CURRENT);
+        b.current = vec![
+            f32::from_le_bytes([1, 2, 3, 4]),
+            f32::from_le_bytes([5, 6, 7, 8]),
+        ];
+        encode(&Record::Sampled(b), &mut out);
+        assert_eq!(out[0], SAMPLED);
+        assert_eq!(out.len(), 5 + 23 + 8);
+        assert_eq!(&out[5 + 23..], &[1, 5, 2, 6, 3, 7, 4, 8]);
+    }
+
+    #[test]
+    fn sampled_four_bytes_a_measure_twelve_with_min_max() {
+        let size = |fields: u8, n: usize| {
+            let mut b = sampled(fields);
+            b.current = vec![0.5; n];
+            if fields & MINMAX != 0 {
+                b.min = vec![0.4; n];
+                b.max = vec![0.6; n];
+            }
+            let mut out = Vec::new();
+            encode(&Record::Sampled(b), &mut out);
+            out.len()
+        };
+        assert_eq!(
+            size(CURRENT | POWER | VOLTAGE, 101) - size(CURRENT | POWER | VOLTAGE, 100),
+            4
+        );
+        assert_eq!(
+            size(CURRENT | MINMAX, 101) - size(CURRENT | MINMAX, 100),
+            12
+        );
+    }
+
+    #[test]
+    fn sampled_times_and_values() {
+        let b = sampled(POWER | CURRENT | MINMAX);
+        assert_eq!(b.time(0), (1797633824, 999_990));
+        // 99.9997 ms a measure, rounded to the us
+        assert_eq!(b.time(1), (1797633825, 99_990));
+        assert_eq!(b.time(2), (1797633825, 199_989));
+        let [p, v, c] = b.values(1);
+        assert_eq!((p, c), (0.75, 0.25));
+        assert!(v.is_nan());
+        let [p_lo, p_hi, c_lo, c_hi] = b.min_max(1);
+        assert_eq!((c_lo, c_hi), (f64::from(0.2f32), f64::from(0.3f32)));
+        assert_eq!(p_lo, f64::from((3.0 * f64::from(0.2f32)) as f32));
+        assert_eq!(p_hi, f64::from((3.0 * f64::from(0.3f32)) as f32));
+        assert!(sampled(CURRENT).min_max(0).iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn sampled_truncated() {
+        let mut out = Vec::new();
+        encode(&Record::Sampled(sampled(CURRENT | MINMAX)), &mut out);
+        assert!(decode(SAMPLED, &out[5..out.len() - 1]).is_err());
     }
 
     #[test]
@@ -433,6 +648,7 @@ mod tests {
         assert!(decode(EVENT, &[0; 3]).is_err());
         assert!(decode(LOSS, &[0; 9]).is_err());
         assert!(decode(9, &[]).is_err());
+        assert!(decode(SAMPLED, &[0; 22]).is_err());
         let mut short: &[u8] = &[HELLO, 10, 0, 0, 0, 1];
         assert!(read_record(&mut short, &mut Vec::new()).is_err());
         let mut huge: &[u8] = &[CONSUMPTION, 0xff, 0xff, 0xff, 0xff];

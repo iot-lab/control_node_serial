@@ -25,12 +25,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::collector_protocol::{self as protocol, ConsumptionBlock, Record};
+use super::SampledMeasure;
+use super::collector_protocol::{self as protocol, ConsumptionBlock, Record, SampledBlock};
 use crate::print_error;
 
 const BLOCK_PERIOD: Duration = Duration::from_millis(100);
 /// A block never holds more (u16 count of the protocol)
 const BLOCK_MAX: usize = 8192;
+/// A PPK2 measure further from the time its block gives it starts a new
+/// block (samples lost, clock dated again)
+const SAMPLED_SLACK_US: u64 = 2;
 /// Records queued for the sender: about a minute at one consumption block
 /// each 100 ms (radio blocks, events and sniffer records share it)
 const QUEUE: usize = 600;
@@ -58,6 +62,7 @@ enum Msg {
 fn count(record: &Record) -> u64 {
     match record {
         Record::Consumption(b) => b.measures.len() as u64,
+        Record::Sampled(b) => b.current.len() as u64,
         Record::Radio { measures, .. } => measures.len() as u64,
         Record::Loss(n) => *n,
         Record::Hello { .. } | Record::End => 0,
@@ -317,6 +322,8 @@ pub struct CollectorOutput {
     dead: Arc<AtomicBool>,
     block: Option<ConsumptionBlock>,
     block_start: Instant,
+    sampled: Option<SampledBlock>,
+    sampled_start: Instant,
     /// Radio block: base time and (dt us, channel, rssi)
     radio_sec: u32,
     radio_usec: u32,
@@ -373,6 +380,8 @@ impl CollectorOutput {
             dead,
             block: None,
             block_start: Instant::now(),
+            sampled: None,
+            sampled_start: Instant::now(),
             radio_sec: 0,
             radio_usec: 0,
             radio: Vec::new(),
@@ -408,6 +417,12 @@ impl CollectorOutput {
     fn send_block(&mut self) {
         if let Some(b) = self.block.take() {
             self.queue(Record::Consumption(b));
+        }
+    }
+
+    fn send_sampled(&mut self) {
+        if let Some(b) = self.sampled.take() {
+            self.queue(Record::Sampled(b));
         }
     }
 
@@ -459,6 +474,45 @@ impl CollectorOutput {
                 .map(|x| x as f32),
         );
         b.measures.push(((time_us - base) as u32, values));
+    }
+
+    /// PPK2 measure: added to the block if it has the same fields and
+    /// voltage and its time is the one the block gives it (within
+    /// SAMPLED_SLACK_US: no sample lost, no new dating of the clock)
+    pub fn sampled(&mut self, m: &SampledMeasure) {
+        if self.dead() {
+            return;
+        }
+        let time_us = u64::from(m.sec) * 1_000_000 + u64::from(m.usec);
+        let fits = self.sampled.as_ref().is_some_and(|b| {
+            let (sec, usec) = b.time(b.current.len());
+            let expected = u64::from(sec) * 1_000_000 + u64::from(usec);
+            b.fields == m.fields
+                && b.voltage == m.voltage
+                && b.current.len() < BLOCK_MAX
+                && time_us.abs_diff(expected) <= SAMPLED_SLACK_US
+        });
+        if !fits || self.sampled_start.elapsed() >= BLOCK_PERIOD {
+            self.send_sampled();
+        }
+        let b = self.sampled.get_or_insert_with(|| SampledBlock {
+            sec: m.sec,
+            usec: m.usec,
+            period_ns: m.period_ns,
+            fields: m.fields,
+            voltage: m.voltage,
+            current: Vec::with_capacity(1024),
+            min: Vec::new(),
+            max: Vec::new(),
+        });
+        if b.current.is_empty() {
+            self.sampled_start = Instant::now();
+        }
+        b.current.push(m.current);
+        if b.fields & protocol::MINMAX != 0 {
+            b.min.push(m.min);
+            b.max.push(m.max);
+        }
     }
 
     pub fn radio(&mut self, sec: u32, usec: u32, channel: u32, rssi: i32) {
@@ -521,6 +575,9 @@ impl CollectorOutput {
         if self.block_start.elapsed() >= BLOCK_PERIOD {
             self.send_block();
         }
+        if self.sampled_start.elapsed() >= BLOCK_PERIOD {
+            self.send_sampled();
+        }
         if self.radio_start.elapsed() >= BLOCK_PERIOD {
             self.send_radio();
         }
@@ -549,6 +606,7 @@ impl CollectorOutput {
         let deadline = Instant::now() + STOP_TIMEOUT;
         self.stopping.store(true, Ordering::Relaxed);
         self.send_block();
+        self.send_sampled();
         self.send_radio();
         if self.dropped > 0
             && !self.dead()
@@ -806,6 +864,54 @@ mod tests {
         assert_eq!(times.len(), 1000);
         assert_eq!(times[0], (5, 0, 11, 0));
         assert_eq!(times[999], (5, 999_000, 18, -9));
+    }
+
+    #[test]
+    fn sampled_measures_in_blocks_cut_at_gaps() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            let (mut s, _) = accept(&listener);
+            read_session(&mut s)
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let fields = protocol::CURRENT | protocol::MINMAX;
+        // 100 us measures, a 200 us gap after the 500th
+        for i in 0..1000u64 {
+            let t = 5_000_000 + i * 100 + if i >= 500 { 200 } else { 0 };
+            out.sampled(&SampledMeasure {
+                sec: (t / 1_000_000) as u32,
+                usec: (t % 1_000_000) as u32,
+                period_ns: 100_000,
+                fields,
+                voltage: 3.0,
+                current: i as f32,
+                min: i as f32 - 0.5,
+                max: i as f32 + 0.5,
+            });
+        }
+        out.stop();
+        let records = collector.join().unwrap();
+        let blocks: Vec<&SampledBlock> = records
+            .iter()
+            .filter_map(|r| match r {
+                Record::Sampled(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].current.len(), 500);
+        assert_eq!(blocks[1].time(0), (5, 50_200));
+        let mut n = 0;
+        for b in blocks {
+            for i in 0..b.current.len() {
+                let t = 5_000_000 + n * 100 + if n >= 500 { 200 } else { 0 };
+                assert_eq!(b.time(i), ((t / 1_000_000) as u32, (t % 1_000_000) as u32));
+                assert_eq!((b.min[i], b.max[i]), (n as f32 - 0.5, n as f32 + 0.5));
+                n += 1;
+            }
+        }
+        assert_eq!(n, 1000);
     }
 
     #[test]

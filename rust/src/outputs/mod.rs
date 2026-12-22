@@ -25,6 +25,41 @@ pub fn strerror(e: &std::io::Error) -> String {
 
 pub const COLLECTOR_TOKEN_ENV: &str = "IOTLAB_COLLECTOR_TOKEN";
 
+/// Consumption measure of a PPK2, one of a series at a fixed period
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampledMeasure {
+    pub sec: u32,
+    pub usec: u32,
+    /// Time to the next measure
+    pub period_ns: u64,
+    /// Values asked (collector_protocol POWER, VOLTAGE, CURRENT), MINMAX
+    /// for the min and max of the samples of the measure
+    pub fields: u8,
+    /// Supply voltage (V)
+    pub voltage: f32,
+    /// Mean, min and max of the current samples (A)
+    pub current: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl SampledMeasure {
+    /// Block of this measure alone: its values computed as the collector
+    /// does, so that the files are the same written here or there
+    fn block(&self) -> collector_protocol::SampledBlock {
+        collector_protocol::SampledBlock {
+            sec: self.sec,
+            usec: self.usec,
+            period_ns: self.period_ns,
+            fields: self.fields,
+            voltage: self.voltage,
+            current: vec![self.current],
+            min: vec![self.min],
+            max: vec![self.max],
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Outputs {
     pub oml: Option<oml::OmlOutputs>,
@@ -122,6 +157,34 @@ impl Outputs {
         }
         if let Some(col) = &mut self.collector {
             col.consumption(sec, usec, p, v, c);
+        }
+    }
+
+    /// PPK2 measure: power and voltage computed from the current and the
+    /// supply voltage; the min and max in the JSON lines and the collector
+    /// only (not in OML)
+    pub fn sampled(&mut self, m: &SampledMeasure) {
+        let b = m.block();
+        let [p, v, c] = b.values(0);
+        let mm = b.min_max(0);
+        if let Some(oml) = &mut self.oml {
+            oml.consumption(m.sec, m.usec, p, v, c);
+        }
+        if self.print {
+            print_measure(&format!(
+                "consumption_measure {}.{:06} {} {} {}\n",
+                m.sec,
+                m.usec,
+                fmt_f(p),
+                fmt_f(v),
+                fmt_f(c)
+            ));
+        }
+        if let Some(json) = &mut self.json {
+            json.consumption_min_max(m.sec, m.usec, [p, v, c], mm);
+        }
+        if let Some(col) = &mut self.collector {
+            col.sampled(m);
         }
     }
 
