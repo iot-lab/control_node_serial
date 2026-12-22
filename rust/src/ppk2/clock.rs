@@ -45,10 +45,10 @@ const WALL_READINGS: usize = 16;
 /// A reading further than this from the line starts an other one: the wall
 /// clock runs at an other rate, in seconds
 const WALL_DEVIATION_S: f64 = 20e-6;
-/// The wall clock is slewed by 10 % at most: what moves it more is a step,
-/// from this size, in seconds
+/// The wall clock is slewed by 10 % at most: what moves it more is a step
 const MAX_SLEW: f64 = 0.11;
-const MIN_STEP_S: f64 = 1e-3;
+/// Steps told to the user, in seconds
+const REPORTED_STEP_S: f64 = 1e-3;
 /// A reading that took long (the process was preempted) is not used, for
 /// this time at most, in seconds
 const MAX_READING_AGE_S: f64 = 1.0;
@@ -65,7 +65,9 @@ pub fn raw_s() -> f64 {
 }
 
 /// Wall clock of the gateway as a function of the raw one: a line fitted over
-/// the last readings of both, started again when the rate changes
+/// the last readings of both, an other one from the last reading when the rate
+/// changes or the clock steps. The samples taken before that reading, read
+/// from the PPK2 some ms later, are dated with the line of their time.
 pub struct WallClock {
     /// Whole seconds of the wall clock at the start: the dates in seconds
     /// since the epoch are known within 240 ns only in f64
@@ -74,6 +76,9 @@ pub struct WallClock {
     readings: VecDeque<(f64, f64)>,
     /// wall time - base - raw time = a + b * raw time
     line: (f64, f64),
+    /// Raw time the line starts from, the one before it
+    from: f64,
+    previous: (f64, f64),
 }
 
 impl WallClock {
@@ -87,6 +92,8 @@ impl WallClock {
             base,
             readings: VecDeque::from([reading]),
             line: (reading.1, 0.0),
+            from: f64::NEG_INFINITY,
+            previous: (reading.1, 0.0),
         }
     }
 
@@ -125,26 +132,42 @@ impl WallClock {
         let mut step = None;
         if let Some(&last) = self.readings.back() {
             let moved = reading.1 - last.1;
-            let deviation = reading.1 - (self.line.0 + self.line.1 * reading.0);
-            if moved.abs() > MIN_STEP_S + MAX_SLEW * (reading.0 - last.0) {
-                step = Some(moved);
+            let stepped = moved.abs() > WALL_DEVIATION_S + MAX_SLEW * (reading.0 - last.0);
+            let deviation = reading.1 - self.offset(reading.0);
+            if stepped || deviation.abs() > WALL_DEVIATION_S {
+                self.previous = self.line;
+                self.from = last.0;
                 self.readings.clear();
-            } else if deviation.abs() > WALL_DEVIATION_S {
-                self.readings.clear();
-                self.readings.push_back(last);
+                if stepped {
+                    step = Some(moved).filter(|m| m.abs() > REPORTED_STEP_S);
+                } else {
+                    self.readings.push_back(last);
+                }
             }
         }
         self.readings.push_back(reading);
         if self.readings.len() > WALL_READINGS {
             self.readings.pop_front();
         }
-        self.line = fit(&self.readings).unwrap_or((reading.1, 0.0));
+        // one reading after a step: the rate has not changed
+        let rate = self.line.1;
+        self.line = fit(&self.readings).unwrap_or((reading.1 - rate * reading.0, rate));
         step
+    }
+
+    /// wall time - base - raw time at raw time `time`
+    fn offset(&self, time: f64) -> f64 {
+        let (a, b) = if time < self.from {
+            self.previous
+        } else {
+            self.line
+        };
+        a + b * time
     }
 
     /// Seconds since `base` at raw time `time`
     fn wall(&self, time: f64) -> f64 {
-        time + self.line.0 + self.line.1 * time
+        time + self.offset(time)
     }
 
     /// Seconds of the wall clock in a second of the raw one
@@ -175,6 +198,8 @@ impl WallClock {
     pub fn set(&mut self, step: f64, rate: f64, time: f64) {
         let offset = self.wall(time) - time + step;
         let at = |t: f64| (t, offset + (rate - 1.0) * (t - time));
+        self.previous = self.line;
+        self.from = time;
         self.readings = VecDeque::from([at(time), at(time + 1.0)]);
         self.line = fit(&self.readings).unwrap();
     }
@@ -441,6 +466,8 @@ mod tests {
             base: 1_797_000_000,
             readings: VecDeque::from([(raw, 0.25)]),
             line: (0.25, 0.0),
+            from: f64::NEG_INFINITY,
+            previous: (0.25, 0.0),
         };
         let error = |wall: &WallClock, t: f64, offset: f64| (wall.wall(t) - t - offset).abs();
         // 20 ppm, the correction of the crystal by NTP
@@ -464,11 +491,44 @@ mod tests {
     }
 
     #[test]
+    fn samples_before_a_change_of_the_wall_clock() {
+        let t = 1000.0;
+        let clock = || WallClock {
+            base: 0,
+            readings: VecDeque::from([(t - 0.04, 5.0), (t, 5.0)]),
+            line: (5.0, 0.0),
+            from: f64::NEG_INFINITY,
+            previous: (5.0, 0.0),
+        };
+        // 0.2 ms, seen by a reading 1 ms after the last one: a step, not a
+        // rate of 20 %; the samples are read 5 ms late, some are older
+        let mut wall = clock();
+        assert_eq!(wall.add((t + 0.001, 5.0002)), None);
+        assert!((wall.offset(t - 0.004) - 5.0).abs() < 1e-9);
+        assert!((wall.offset(t + 0.001) - 5.0002).abs() < 1e-9);
+        wall.add((t + 0.041, 5.0002));
+        assert!((wall.offset(t + 0.03) - 5.0002).abs() < 1e-9);
+        // slewed by 5 % from the last reading: no jump there
+        let mut wall = clock();
+        assert_eq!(wall.add((t + 0.04, 5.002)), None);
+        assert!((wall.offset(t - 0.004) - 5.0).abs() < 1e-9);
+        assert!((wall.offset(t) - 5.0).abs() < 1e-9);
+        assert!((wall.offset(t + 0.02) - 5.001).abs() < 1e-9);
+        // three seconds: told, the older samples keep their dates
+        let mut wall = clock();
+        assert!((wall.add((t + 0.04, 2.0)).unwrap() + 3.0).abs() < 1e-9);
+        assert!((wall.offset(t - 0.004) - 5.0).abs() < 1e-9);
+        assert!((wall.offset(t + 0.036) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn dates() {
         let wall = WallClock {
             base: 1_797_633_824,
             readings: VecDeque::new(),
             line: (-99.75, 0.0),
+            from: f64::NEG_INFINITY,
+            previous: (-99.75, 0.0),
         };
         assert_eq!(wall.date(100.0), (1_797_633_824, 250_000));
         assert_eq!(wall.date(100.749_999_6), (1_797_633_825, 0));
