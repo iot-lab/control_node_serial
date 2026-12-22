@@ -586,4 +586,88 @@ mod tests {
              {\"stream\":\"consumption\",\"time\":\"10.100000\",\"power\":5}\n"
         );
     }
+
+    fn started(paths: [Option<String>; 4], socket: Option<&str>) -> bool {
+        JsonOutputs::start(&paths, socket, 0).is_ok()
+    }
+
+    #[test]
+    fn refused_at_start() {
+        let long = format!("{}:1", "h".repeat(256));
+        for address in ["host", "host:", ":24224", &long, "host:1234567890123456"] {
+            assert!(!started(Default::default(), Some(address)), "{address}");
+        }
+        let path = Some("/nonexistent/r.jsonl".to_string());
+        assert!(!started([None, path, None, None], None));
+        // told, the files are written all the same
+        assert!(started(Default::default(), Some("localhost:port")));
+    }
+
+    /// Measures sent until one arrives
+    fn until_received(
+        out: &mut JsonOutputs,
+        listener: &std::net::TcpListener,
+    ) -> std::net::TcpStream {
+        let start = std::time::Instant::now();
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            out.radio(1, 2, 11, -3);
+            if let Ok((peer, _)) = listener.accept() {
+                peer.set_nonblocking(false).unwrap();
+                return peer;
+            }
+            assert!(start.elapsed().as_secs() < 10, "no connection");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn stream_connected_again() {
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = std::net::TcpListener::bind(local) else {
+                // no IPv6 on this machine
+                continue;
+            };
+            let port = listener.local_addr().unwrap().port();
+            let host = local.trim_end_matches(":0").trim_matches(['[', ']']);
+            let addr = format!("{host}:{port}");
+            let mut out = JsonOutputs::start(&Default::default(), Some(&addr), 0).unwrap();
+            // the server of the stream restarts
+            drop(until_received(&mut out, &listener));
+            let mut peer = until_received(&mut out, &listener);
+            out.event(3, 4, 1, "gpio0");
+            out.stop();
+            let mut got = String::new();
+            std::io::Read::read_to_string(&mut peer, &mut got).unwrap();
+            let last = got.lines().last();
+            let event =
+                "{\"stream\":\"event\",\"time\":\"3.000004\",\"value\":1,\"name\":\"gpio0\"}";
+            assert_eq!(last, Some(event), "{addr}");
+        }
+    }
+
+    #[test]
+    fn slow_stream_never_waited() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut out = JsonOutputs::start(&Default::default(), Some(&addr), 0).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        // 12 MB, it reads nothing: more than the sockets hold
+        let sent = 150_000;
+        let start = std::time::Instant::now();
+        for usec in 0..sent {
+            out.radio(1, usec, 11, -3);
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        drop(out);
+        // the lines dropped are whole ones, only the last one may be cut
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut got).unwrap();
+        let lines: Vec<&str> = got.lines().collect();
+        assert!((100..sent as usize).contains(&lines.len()));
+        for line in &lines[..lines.len() - 1] {
+            assert!(line.starts_with("{\"stream\":\"radio\""), "{line}");
+            assert!(line.ends_with("\"rssi\":-3}"), "{line}");
+        }
+    }
 }

@@ -83,5 +83,18 @@ mod tests {
             TimeVal { sec: 10, usec: 400 },
         );
         assert_eq!(r, TimeVal { sec: 0, usec: 100 });
+        // more than a second in the us
+        let late = TimeVal {
+            sec: 10,
+            usec: 2_500_100,
+        };
+        let r = TimeVal::subtract(late, TimeVal { sec: 8, usec: 100 });
+        assert_eq!(
+            r,
+            TimeVal {
+                sec: 4,
+                usec: 500_000
+            }
+        );
     }
 }

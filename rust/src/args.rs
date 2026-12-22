@@ -191,6 +191,9 @@ mod tests {
         assert_eq!(a.stream_period_ms, 100);
         assert_eq!(p(&["-dt", "/dev/y"]).unwrap().tty_path, "/dev/y");
         assert_eq!(p(&[]).unwrap().tty_path, TTY_PATH);
+        // as getopt: words that are not options skipped, the end of them
+        assert!(p(&["word", "-", "-d"]).unwrap().print_measures);
+        assert!(!p(&["--", "-d"]).unwrap().print_measures);
         let a = p(&["-m", "site:30100", "-nm3-1"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30100"));
         assert_eq!(a.node.as_deref(), Some("m3-1"));
@@ -221,6 +224,7 @@ mod tests {
     fn errors() {
         for bad in [
             &["-x"][..],
+            &["-\t"],
             &["-t"],
             &["-m"],
             &["-j", "other=x"],

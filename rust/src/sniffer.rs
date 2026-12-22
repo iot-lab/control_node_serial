@@ -118,41 +118,140 @@ impl SnifferServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::io::Read;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A server and its port: one of this process and test, below 32768 (the
+    /// outgoing connections of the machine have the ones above)
+    pub(crate) fn server() -> (u16, Arc<SnifferServer>) {
+        static NEXT: AtomicU16 = AtomicU16::new(0);
+        let first = (std::process::id() % 100) as u16 * 10;
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            assert!(n < 1000, "no free port");
+            let port = 31000 + (first + n) % 1000;
+            if let Some(server) = SnifferServer::start(port) {
+                return (port, server);
+            }
+        }
+    }
+
+    /// A client, once the server took it
+    pub(crate) fn client(port: u16, server: &SnifferServer) -> TcpStream {
+        let start = Instant::now();
+        let client = loop {
+            if let Ok(client) = TcpStream::connect(("127.0.0.1", port)) {
+                break client;
+            }
+            assert!(start.elapsed() < TIMEOUT, "the server does not listen");
+            thread::sleep(Duration::from_millis(10));
+        };
+        while server.client.lock().unwrap().stream.is_none() {
+            assert!(start.elapsed() < TIMEOUT, "client not taken");
+            thread::sleep(Duration::from_millis(1));
+        }
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        client
+    }
 
     #[test]
     fn one_client_at_a_time() {
-        // a port of this process, below 32768: the outgoing connections of
-        // the machine have the ones above
-        let first = (std::process::id() % 1000) as u16;
-        let (port, server) = (0..1000)
-            .map(|n| 31000 + (first + n) % 1000)
-            .find_map(|port| Some((port, SnifferServer::start(port)?)))
-            .expect("no free port");
-        let mut c1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        // wait for the server to take the client
-        for _ in 0..100 {
-            if server.client.lock().unwrap().stream.is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        let (port, server) = server();
+        let mut c1 = client(port, &server);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
         server.send_packet(b"EX\x02packet");
         let mut buf = [0u8; 9];
         c1.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"EX\x02packet");
         drop(c1);
-        let mut ok = false;
-        for _ in 0..100 {
-            thread::sleep(Duration::from_millis(20));
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                ok = true;
+        // served again once the server saw it leave
+        while server.client.lock().unwrap().stream.is_some() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        client(port, &server);
+    }
+
+    #[test]
+    fn port_in_use() {
+        let (port, _server) = server();
+        assert!(SnifferServer::start(port).is_none());
+    }
+
+    #[test]
+    fn port_taken_while_a_client_is_served() {
+        let (port, server) = server();
+        let c1 = client(port, &server);
+        let other = TcpListener::bind(("0.0.0.0", port)).unwrap();
+        drop(c1);
+        thread::sleep(Duration::from_millis(300));
+        drop(other);
+        // it tries again each second
+        client(port, &server);
+    }
+
+    #[test]
+    fn slow_client() {
+        let (port, server) = server();
+        let mut slow = client(port, &server);
+        // it reads nothing: the packets it has no room for are dropped, or
+        // it is disconnected when one is cut; the server never waits
+        let packet = |n: u32| [n; 25].map(u32::to_le_bytes).concat();
+        let start = Instant::now();
+        let mut sent = 0;
+        while server.client.lock().unwrap().dropped < 10 && sent < 1_000_000 {
+            server.send_packet(&packet(sent));
+            sent += 1;
+            if server.client.lock().unwrap().stream.is_none() {
                 break;
             }
         }
-        assert!(ok, "server did not listen again");
+        assert!(sent < 1_000_000, "nothing dropped");
+        assert!(start.elapsed() < TIMEOUT, "{:?}", start.elapsed());
+        // what it gets is whole packets, but the last one if it was cut
+        drop(server);
+        slow.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = slow.read_to_end(&mut got);
+        let packets = got.as_chunks::<100>().0;
+        assert!(packets.len() > 10);
+        let numbers = packets.iter().map(|bytes| {
+            let n = u32::from_le_bytes(*bytes.first_chunk().unwrap());
+            assert_eq!(bytes[..], packet(n), "cut or mixed");
+            n
+        });
+        assert!(numbers.is_sorted());
+    }
+
+    #[test]
+    fn client_without_room() {
+        let (port, server) = server();
+        let slow = client(port, &server);
+        let fill = || {
+            let c = server.client.lock().unwrap();
+            let fd = c.stream.as_ref().unwrap().as_raw_fd();
+            let bytes = [0u8; 4096];
+            let mut filled = false;
+            // SAFETY: open socket, valid buffer
+            while unsafe { libc::send(fd, bytes.as_ptr().cast(), 4096, libc::MSG_DONTWAIT) } > 0 {
+                filled = true;
+            }
+            filled
+        };
+        // the system still moves bytes to the client for a while
+        while fill() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        for _ in 0..3 {
+            server.send_packet(b"EX\x02packet");
+        }
+        let c = server.client.lock().unwrap();
+        assert_eq!(c.dropped, 3);
+        assert!(c.stream.is_some(), "disconnected");
+        drop(slow);
     }
 }

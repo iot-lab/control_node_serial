@@ -269,4 +269,29 @@ mod tests {
         assert_eq!(lines.lines().count(), 1, "{lines}");
         assert!(lines.contains("\"length\":0"), "{lines}");
     }
+
+    /// The packet for the sniffer tools: ZEP header and frame, without the
+    /// type of the control node frame nor a byte more
+    #[test]
+    fn sniffed_packet_served() {
+        let (port, server) = crate::sniffer::tests::server();
+        let mut client = crate::sniffer::tests::client(port, &server);
+        let outputs = Arc::new(Mutex::new(Outputs::default()));
+        let mut decoder = Decoder::new(outputs, Some(server), Arc::new(Mutex::new(None)));
+        let mut expected = Vec::new();
+        for psdu in [&b"\x41\x98abc"[..], b"\x41\x98de"] {
+            let (mut data, len) = sniffer_frame(psdu.len() as u8);
+            data[33..33 + psdu.len()].copy_from_slice(psdu);
+            // what follows in the buffer of the parser
+            data[len] = 0xee;
+            decoder.decode(&data, len);
+            expected.extend_from_slice(&data[1..33]);
+            expected.extend_from_slice(psdu);
+        }
+        let mut got = vec![0; expected.len()];
+        std::io::Read::read_exact(&mut client, &mut got).unwrap();
+        assert_eq!(got, expected);
+        client.set_nonblocking(true).unwrap();
+        assert!(std::io::Read::read(&mut client, &mut [0; 1]).is_err());
+    }
 }

@@ -121,6 +121,8 @@ mod tests {
         assert_eq!(fmt_f(0.121160), "0.121160");
         assert_eq!(fmt_f(3.2725), "3.272500");
         assert_eq!(fmt_f(f64::NAN), "nan");
+        assert_eq!(fmt_f(f64::NEG_INFINITY), "-inf");
+        assert_eq!(fmt_f(f64::INFINITY), "inf");
         assert_eq!(fmt_f(-0.0000004), "-0.000000");
     }
 }

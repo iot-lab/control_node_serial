@@ -453,5 +453,32 @@ mod tests {
                 .is_err()
         );
         assert!(OmlConfig::parse("nothing").is_err());
+        assert!(
+            OmlConfig::parse("<omlc><collect url='file:/x' encoding='binary'/></omlc>").is_err()
+        );
+        // not closed
+        assert!(OmlConfig::parse("<!-- <omlc id='a'>").is_err());
+        assert!(OmlConfig::parse("<omlc id='a'").is_err());
+        let commented = "<!-- <omlc id='a'> --><omlc id='b'></omlc>";
+        assert_eq!(OmlConfig::parse(commented).unwrap().id, "b");
+    }
+
+    #[test]
+    fn file_that_cannot_be_written() {
+        let dir = std::env::temp_dir().join(format!("cns-oml-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = XML
+            .replace("{dir}/consumption", "/nonexistent/consumption")
+            .replace("{dir}", &dir.to_string_lossy());
+        let mut oml = OmlOutputs::start(&OmlConfig::parse(&xml).unwrap()).unwrap();
+        // the other files are written
+        for usec in 0..3 {
+            oml.consumption(1, usec, 0.1, 3.2, 0.03);
+            oml.radio(1, usec, 11, -91);
+        }
+        oml.flush();
+        let radio = std::fs::read_to_string(dir.join("radio.oml")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(radio.matches("\t11\t-91\n").count(), 3);
     }
 }

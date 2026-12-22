@@ -1163,4 +1163,76 @@ mod tests {
         );
         out.stop();
     }
+
+    #[test]
+    fn what_a_full_queue_drops_is_told() {
+        let mut out = CollectorOutput::start("127.0.0.1:9", "n", 0, "");
+        // a queue of one place, that nothing reads for now
+        let (tx, queue) = mpsc::sync_channel(1);
+        out.tx = tx;
+        let event = |usec| Record::Event {
+            sec: 1,
+            usec,
+            value: 1,
+            name: "gpio0".into(),
+        };
+        out.queue(vec![event(1)]);
+        assert_eq!(out.dropped, [0; 4]);
+        out.queue(vec![event(2), current(1), event(3)]);
+        out.queue(vec![event(4)]);
+        assert_eq!(out.dropped, [1, 0, 3, 0]);
+        let received = || match queue.recv_timeout(TEST_TIMEOUT) {
+            Ok(Msg::Records(records)) => records,
+            _ => panic!("no records"),
+        };
+        assert_eq!(received(), [event(1)]);
+        out.queue(vec![event(5)]);
+        let loss = |stream, measures| Record::Loss { stream, measures };
+        assert_eq!(
+            received(),
+            [
+                loss(protocol::CONSUMPTION_STREAM, 1),
+                loss(protocol::EVENT_STREAM, 3),
+                event(5)
+            ]
+        );
+        assert_eq!(out.dropped, [0; 4]);
+    }
+
+    #[test]
+    fn wrong_answers_of_the_collector() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            // not the answer to a hello
+            let (mut s, _) = accept(&listener);
+            let _ = protocol::read_record(&mut s, &mut Vec::new());
+            protocol::write_record(&mut s, &Record::Written(1)).unwrap();
+            // welcomed, then a record longer than any answer
+            let (mut s, _) = accept(&listener);
+            let first = welcome(&mut s, 0, 1);
+            s.write_all(&[protocol::WRITTEN, 0, 4, 0, 0]).unwrap();
+            // the end answered in two pieces
+            let (mut s, _) = accept(&listener);
+            let second = welcome(&mut s, 0, 2);
+            let mut end = Vec::new();
+            protocol::encode(&Record::End, &mut end);
+            s.write_all(&end[..2]).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            s.write_all(&end[2..]).unwrap();
+            (first, second)
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        out.consumption(1, 0, f64::NAN, f64::NAN, 0.5);
+        out.close_block();
+        out.send_batch();
+        // tried again each second
+        thread::sleep(Duration::from_millis(1500));
+        let t = Instant::now();
+        out.stop();
+        assert!(t.elapsed() < STOP_TIMEOUT, "{:?}", t.elapsed());
+        let (first, second) = collector.join().unwrap();
+        assert_eq!(first, [current(1)]);
+        assert_eq!(second, [current(1), Record::End]);
+    }
 }
