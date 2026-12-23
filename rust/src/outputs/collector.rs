@@ -214,8 +214,10 @@ impl Sender {
             if self.conn.is_none() && !self.reconnect() {
                 return;
             }
+            // the answers first: a collector that stops says how many records
+            // it wrote, then a record sent ends the connection
             if self.conn.is_some()
-                && let Err(e) = self.send().and_then(|()| self.read_answers())
+                && let Err(e) = self.read_answers().and_then(|()| self.send())
             {
                 self.report(&e.to_string());
                 self.conn = None;
@@ -1119,6 +1121,36 @@ mod tests {
         assert_eq!(second, [current(3)]);
         assert_eq!(third, [current(4)]);
         assert_eq!(fourth, [Record::End]);
+    }
+
+    #[test]
+    fn last_count_of_a_collector_that_stops() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            let (mut s, _) = accept(&listener);
+            let first = welcome(&mut s, 0, 3);
+            // records go on coming, that it does not read: the connection
+            // is reset right after the count
+            thread::sleep(Duration::from_millis(100));
+            protocol::write_record(&mut s, &Record::Written(3)).unwrap();
+            drop(s);
+            // the next collector counts from 0 again
+            let (mut s, _) = accept(&listener);
+            (first, welcome(&mut s, 0, 1))
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut sec = 0;
+        while !collector.is_finished() {
+            sec += 1;
+            out.consumption(sec, 0, f64::NAN, f64::NAN, 0.5);
+            out.close_block();
+            out.send_batch();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (first, next) = collector.join().unwrap();
+        assert_eq!(first, [current(1), current(2), current(3)]);
+        assert_eq!(next, [current(4)], "sent twice");
     }
 
     #[test]
