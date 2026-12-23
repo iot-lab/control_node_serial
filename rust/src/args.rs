@@ -3,6 +3,8 @@
 
 //! Command line, as getopt "dt:c:j:s:p:" of the C code
 
+use std::net::Ipv4Addr;
+
 use crate::outputs::json::stream_from_name;
 use crate::print_error;
 
@@ -28,11 +30,12 @@ pub struct Args {
     pub stream_period_ms: u32,
     pub collector: Option<String>,
     pub node: Option<String>,
+    pub source: Option<Ipv4Addr>,
 }
 
 pub fn usage(program: &str) {
     print_error(&format!(
-        "Usage: {program} [--backend iotlab|ppk2] [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]] [-m host:port [-n node]]\n"
+        "Usage: {program} [--backend iotlab|ppk2] [-d] [-t tty_path] [-c oml_config_file] [-j stream=path]... [-s host:port [-p period_ms]] [-m host:port [-n node] [-b address]]\n"
     ));
     print_error("  backend: Control node, first argument. iotlab (default), its options below;\n");
     print_error("     ppk2, a Nordic PPK2, its options printed when no tty is given.\n");
@@ -47,6 +50,7 @@ pub fn usage(program: &str) {
     print_error("  m: Measures collector address.\n");
     print_error("  n: Node name sent to the collector. Default the host name.\n");
     print_error("     Session token in the environment variable IOTLAB_COLLECTOR_TOKEN.\n");
+    print_error("  b: IPv4 address the collector connections come from.\n");
 }
 
 /// strtol base 10 of the whole string, as checked by the C code
@@ -111,7 +115,7 @@ pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
                 a.print_measures = true;
                 continue;
             }
-            if !"tcjspmn".contains(opt) {
+            if !"tcjspmnb".contains(opt) {
                 if opt.is_ascii_graphic() || opt == ' ' {
                     return fail(format!("Unknown option `-{opt}`.\n"));
                 }
@@ -132,6 +136,10 @@ pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
                 's' => a.socket_addr = Some(value),
                 'm' => a.collector = Some(value),
                 'n' => a.node = Some(value),
+                'b' => match value.parse() {
+                    Ok(source) => a.source = Some(source),
+                    Err(_) => return fail(format!("Invalid address '{value}'\n")),
+                },
                 'j' => match value.split_once('=') {
                     Some((name, path)) if !path.is_empty() => match stream_from_name(name) {
                         Some(s) => a.json_paths[s] = Some(path.to_string()),
@@ -197,6 +205,9 @@ mod tests {
         let a = p(&["-m", "site:30100", "-nm3-1"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30100"));
         assert_eq!(a.node.as_deref(), Some("m3-1"));
+        assert_eq!(a.source, None);
+        let a = p(&["-b", "172.16.6.3"]).unwrap();
+        assert_eq!(a.source, Some(Ipv4Addr::new(172, 16, 6, 3)));
     }
 
     #[test]
@@ -227,6 +238,7 @@ mod tests {
             &["-\t"],
             &["-t"],
             &["-m"],
+            &["-b", "m3-1"],
             &["-j", "other=x"],
             &["-j", "radio="],
             &["-j", "radio"],

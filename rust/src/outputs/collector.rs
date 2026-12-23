@@ -18,8 +18,8 @@
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -92,9 +92,61 @@ impl From<io::Error> for ConnectError {
     }
 }
 
+/// `TcpStream::connect_timeout` from an address of this host
+fn connect_from(source: Ipv4Addr, to: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let SocketAddr::V4(to) = to else {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "no IPv4 address of the collector",
+        ));
+    };
+    // SAFETY: no pointer given, the new descriptor is owned by the stream
+    let sock = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        TcpStream::from_raw_fd(fd)
+    };
+    // SO_SNDTIMEO, the time given to connect() too
+    sock.set_write_timeout(Some(timeout))?;
+    type Call =
+        unsafe extern "C" fn(libc::c_int, *const libc::sockaddr, libc::socklen_t) -> libc::c_int;
+    let calls: [(Call, SocketAddrV4); 2] = [
+        (libc::bind, SocketAddrV4::new(source, 0)),
+        (libc::connect, to),
+    ];
+    for (call, address) in calls {
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: address.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(address.ip().octets()),
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: open socket, IPv4 address of the size given
+        let r = unsafe {
+            call(
+                sock.as_raw_fd(),
+                (&raw const address).cast(),
+                size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(sock)
+}
+
 /// Connection welcomed by the collector, with its count of the records
 /// written
-fn connect(addr: &str, hello: &Record) -> Result<(TcpStream, u64), ConnectError> {
+fn connect(
+    addr: &str,
+    source: Option<Ipv4Addr>,
+    hello: &Record,
+) -> Result<(TcpStream, u64), ConnectError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut error = io::Error::new(ErrorKind::InvalidInput, "no address");
     let mut sock = None;
@@ -103,7 +155,11 @@ fn connect(addr: &str, hello: &Record) -> Result<(TcpStream, u64), ConnectError>
         if left.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&a, left) {
+        let connected = match source {
+            Some(source) => connect_from(source, a, left),
+            None => TcpStream::connect_timeout(&a, left),
+        };
+        match connected {
             Ok(s) => {
                 sock = Some(s);
                 break;
@@ -167,6 +223,7 @@ struct Pending {
 /// wrote them, reconnection every second while it can't be reached
 struct Sender {
     addr: String,
+    source: Option<Ipv4Addr>,
     hello: Record,
     stopping: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
@@ -263,7 +320,7 @@ impl Sender {
             return true;
         }
         self.last_attempt = Some(Instant::now());
-        match connect(&self.addr, &self.hello) {
+        match connect(&self.addr, self.source, &self.hello) {
             Ok((sock, count)) => {
                 if self.base + count < self.written {
                     // restarted, it counts from 0 again
@@ -426,8 +483,15 @@ fn block_dt(base_us: u64, time_us: u64) -> Option<u32> {
 
 impl CollectorOutput {
     /// `token`: the token of the session the site manager opened at the
-    /// collector for the experiment of the node
-    pub fn start(addr: &str, node: &str, stream_period_ms: u32, token: &str) -> CollectorOutput {
+    /// collector for the experiment of the node; `source`: address the
+    /// connections come from, that the collector checks, any without it
+    pub fn start(
+        addr: &str,
+        node: &str,
+        stream_period_ms: u32,
+        token: &str,
+        source: Option<Ipv4Addr>,
+    ) -> CollectorOutput {
         let (tx, rx) = mpsc::sync_channel(QUEUE);
         let (done_tx, done) = mpsc::channel::<()>();
         let hello = Record::Hello {
@@ -442,6 +506,7 @@ impl CollectorOutput {
         let dead = Arc::new(AtomicBool::new(false));
         let s = Sender {
             addr: addr.to_string(),
+            source,
             hello,
             stopping: stopping.clone(),
             dead: dead.clone(),
@@ -785,7 +850,7 @@ mod tests {
             let (mut s, _) = accept(&listener);
             read_session(&mut s)
         });
-        let mut out = CollectorOutput::start(&addr, "custom-2", 100, "0123456789abcdef");
+        let mut out = CollectorOutput::start(&addr, "custom-2", 100, "0123456789abcdef", None);
         out.consumption(10, 999_000, f64::NAN, f64::NAN, 0.5);
         out.consumption(11, 500, f64::NAN, f64::NAN, 0.25);
         out.event(11, 600, 1, "gpio0");
@@ -857,7 +922,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         for i in 0..10 {
             out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
         }
@@ -931,7 +996,7 @@ mod tests {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "wrong");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "wrong", None);
         for i in 0..50 {
             out.consumption(1, i, f64::NAN, f64::NAN, 0.5);
             out.radio(1, i, 11, -50);
@@ -955,7 +1020,7 @@ mod tests {
             thread::sleep(Duration::from_secs(8));
             drop(s);
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         // more than the socket buffers hold
         for i in 0..(BLOCK_MAX as u32 * 400) {
             out.consumption(i / 1_000_000, i % 1_000_000, f64::NAN, f64::NAN, 0.5);
@@ -978,7 +1043,7 @@ mod tests {
             let (mut s, _) = accept(&listener);
             read_session(&mut s)
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         for i in 0..1000u32 {
             out.radio(5, i * 1000, 11 + i % 16, -(i as i32 % 90));
         }
@@ -1016,7 +1081,7 @@ mod tests {
             let (mut s, _) = accept(&listener);
             read_session(&mut s)
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         let fields = protocol::CURRENT | protocol::MINMAX;
         // 100 us measures, a 200 us gap after the 500th
         for i in 0..1000u64 {
@@ -1104,7 +1169,7 @@ mod tests {
             protocol::write_record(&mut s, &Record::End).unwrap();
             (first, second, third, fourth)
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         for sec in 1..=3 {
             out.consumption(sec, 0, f64::NAN, f64::NAN, 0.5);
             out.close_block();
@@ -1139,7 +1204,7 @@ mod tests {
             let (mut s, _) = accept(&listener);
             (first, welcome(&mut s, 0, 1))
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         let mut sec = 0;
         while !collector.is_finished() {
             sec += 1;
@@ -1154,12 +1219,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_from_the_address_of_the_node() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let source = Ipv4Addr::new(127, 0, 0, 2);
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", Some(source));
+        let (mut s, peer) = accept(&listener);
+        assert_eq!(peer.ip(), source);
+        out.event(1, 0, 1, "gpio0");
+        let collector = thread::spawn(move || read_session(&mut s).len());
+        out.stop();
+        assert_eq!(collector.join().unwrap(), 3);
+        // not an address of this host, nobody there
+        let not_ours = Ipv4Addr::new(192, 0, 2, 1);
+        let to = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(1);
+        assert!(connect_from(not_ours, to, timeout).is_err());
+        drop(listener);
+        let e = connect_from(source, to, timeout).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ConnectionRefused);
+        assert!(connect_from(source, "[::1]:1".parse().unwrap(), timeout).is_err());
+    }
+
+    #[test]
     fn losses_by_stream_and_events_in_batches() {
         // nothing listens: the queue fills up
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         drop(listener);
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         for i in 0..5000 {
             out.event(1, i, 1, "gpio0");
         }
@@ -1198,7 +1286,7 @@ mod tests {
 
     #[test]
     fn what_a_full_queue_drops_is_told() {
-        let mut out = CollectorOutput::start("127.0.0.1:9", "n", 0, "");
+        let mut out = CollectorOutput::start("127.0.0.1:9", "n", 0, "", None);
         // a queue of one place, that nothing reads for now
         let (tx, queue) = mpsc::sync_channel(1);
         out.tx = tx;
@@ -1254,7 +1342,7 @@ mod tests {
             s.write_all(&end[2..]).unwrap();
             (first, second)
         });
-        let mut out = CollectorOutput::start(&addr, "n", 0, "");
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
         out.consumption(1, 0, f64::NAN, f64::NAN, 0.5);
         out.close_block();
         out.send_batch();

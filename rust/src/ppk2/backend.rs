@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -143,7 +144,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 pub const USAGE: &str = "usage: control_node_serial_interface --backend ppk2 -t <tty> \
 [-c <oml config>] [-j <stream>=<path>]... [-s <host:port> [-p <stream period ms>]] [-d] [--mv <source mV>] \
-[--pulse-line <line> [--chip <gpiochip>] | --pps] [-m <host:port> [-n <name>]]";
+[--pulse-line <line> [--chip <gpiochip>] | --pps] [-m <host:port> [-n <name>] [-b <address>]]";
 
 #[derive(Debug, PartialEq)]
 pub struct Args {
@@ -161,6 +162,8 @@ pub struct Args {
     pub chip: String,
     pub collector: Option<String>,
     pub node: Option<String>,
+    /// Address the collector connections come from
+    pub source: Option<Ipv4Addr>,
 }
 
 pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
@@ -177,6 +180,7 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
         chip: "/dev/gpiochip0".into(),
         collector: None,
         node: None,
+        source: None,
     };
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
@@ -212,6 +216,7 @@ pub fn parse_args(argv: Vec<String>) -> Result<Args, String> {
             "--chip" => args.chip = value()?,
             "-m" | "--collector" => args.collector = Some(value()?),
             "-n" | "--node" => args.node = Some(value()?),
+            "-b" => args.source = Some(value()?.parse().map_err(|e| format!("-b: {e}"))?),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }
     }
@@ -643,7 +648,7 @@ pub fn run(args: Args) -> Result<(), String> {
     let mut outputs = outputs;
     if let Some(addr) = &args.collector {
         let node = args.node.clone().unwrap_or_else(crate::hostname);
-        outputs.add_collector(addr, &node, args.stream_period_ms);
+        outputs.add_collector(addr, &node, args.stream_period_ms, args.source);
     }
     let line = args.pulse_line.map(|line| {
         let pulses = Arc::new(Mutex::new(VecDeque::new()));
@@ -804,6 +809,9 @@ mod tests {
         let a = p(&["-t", "/dev/x", "-m", "site:30150", "-n", "custom_2"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30150"));
         assert_eq!(a.node.as_deref(), Some("custom_2"));
+        assert_eq!(a.source, None);
+        let a = p(&["-t", "/dev/x", "-b", "172.16.6.3"]).unwrap();
+        assert_eq!(a.source, Some(Ipv4Addr::new(172, 16, 6, 3)));
         let a = p(&["-t", "/dev/x", "--collector", "site:30150", "--node", "c"]).unwrap();
         assert_eq!(a.collector.as_deref(), Some("site:30150"));
         for bad in [
@@ -812,6 +820,7 @@ mod tests {
             &["-t", "/dev/x", "-j", "other=x"],
             &["-t", "/dev/x", "-p", "0"],
             &["-t", "/dev/x", "--mv"],
+            &["-t", "/dev/x", "-b", "custom-2"],
             &["-t", "/dev/x", "-x"],
             &[],
         ] {

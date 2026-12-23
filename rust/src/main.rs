@@ -146,7 +146,7 @@ fn iotlab(program: &str, options: &[String]) -> ExitCode {
         Ok(mut o) => {
             if let Some(addr) = &a.collector {
                 let node = a.node.clone().unwrap_or_else(control_node_serial::hostname);
-                o.add_collector(addr, &node, a.stream_period_ms);
+                o.add_collector(addr, &node, a.stream_period_ms, a.source);
             }
             Arc::new(Mutex::new(o))
         }

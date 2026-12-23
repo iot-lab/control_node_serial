@@ -94,10 +94,11 @@ built with `cargo build --release --example ppk2_bench`.
 
 ## Measures collector
 
-`-m <host:port> -n <node>`: the measures go to the measures collector of
-the site (protocol 2, `src/outputs/collector_protocol.rs`). The records it
+`-m <host:port> -n <node> [-b <address>]`: the measures go to the measures
+collector of the site (protocol 2, `src/outputs/collector_protocol.rs`). The records it
 did not report as written to the files are kept (8 MB, then the queue of
 about a minute) and sent again after a broken connection or a restart of
 the collector; the gateway tries again each second, until the collector
 refuses the session. What had to be dropped is told by loss records, by
-stream.
+stream. The collector checks the address of the connection: `-b` gives the
+one of the node, on a gateway with several open nodes.

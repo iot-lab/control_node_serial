@@ -9,6 +9,8 @@ pub mod collector_protocol;
 pub mod json;
 pub mod oml;
 
+use std::net::Ipv4Addr;
+
 use crate::numfmt::fmt_f;
 use crate::print_error;
 
@@ -106,14 +108,22 @@ impl Outputs {
 
     /// Measures also sent to the measures-collector at `addr`, with the
     /// session token of the environment variable COLLECTOR_TOKEN_ENV (not
-    /// an option: the command lines of the processes are public)
-    pub fn add_collector(&mut self, addr: &str, node: &str, stream_period_ms: u32) {
+    /// an option: the command lines of the processes are public), from the
+    /// address `source`
+    pub fn add_collector(
+        &mut self,
+        addr: &str,
+        node: &str,
+        stream_period_ms: u32,
+        source: Option<Ipv4Addr>,
+    ) {
         let token = std::env::var(COLLECTOR_TOKEN_ENV).unwrap_or_default();
         self.collector = Some(collector::CollectorOutput::start(
             addr,
             node,
             stream_period_ms,
             &token,
+            source,
         ));
     }
 
