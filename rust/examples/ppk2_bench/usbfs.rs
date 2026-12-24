@@ -9,6 +9,8 @@ use std::io;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
+use control_node_serial::ppk2::Port;
+
 /// Data interface of the PPK2 (CDC data class) and its endpoints
 pub const DATA_INTERFACE: u32 = 2;
 pub const EP_IN: u8 = 0x81;
@@ -83,7 +85,7 @@ pub struct UsbBulk {
     #[allow(clippy::vec_box)]
     urbs: Vec<Box<Urb>>,
     buffers: Vec<Vec<u8>>,
-    /// Data of a reaped transfer not yet returned by read()
+    /// Data of a reaped transfer not yet returned by receive()
     leftover: Vec<u8>,
 }
 
@@ -167,9 +169,11 @@ impl UsbBulk {
         // SAFETY: the urb and its buffer live in self until reaped or discarded
         check(unsafe { libc::ioctl(self.dev.as_raw_fd(), USBDEVFS_SUBMITURB, ptr) })
     }
+}
 
+impl Port for UsbBulk {
     /// Send a command on the bulk out endpoint
-    pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         let mut data = bytes.to_vec();
         let mut transfer = BulkTransfer {
             ep: libc::c_uint::from(EP_OUT),
@@ -182,7 +186,7 @@ impl UsbBulk {
     }
 
     /// Data of the next completed transfer, 0 after 100 ms without one
-    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn receive(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.leftover.is_empty() {
             let mut pfd = libc::pollfd {
                 fd: self.dev.as_raw_fd(),
@@ -243,7 +247,7 @@ impl Drop for UsbBulk {
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            // SAFETY: as in read()
+            // SAFETY: as in receive()
             unsafe {
                 libc::poll(&mut pfd, 1, 200);
                 libc::ioctl(fd, USBDEVFS_REAPURBNDELAY, &mut reaped);

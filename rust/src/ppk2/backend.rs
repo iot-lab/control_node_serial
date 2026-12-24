@@ -879,9 +879,7 @@ mod tests {
         let file = std::fs::File::open("/dev/null").unwrap();
         let json = [Some(path.to_str().unwrap().to_string()), None, None, None];
         let mut m = Measuring {
-            ppk: Ppk2 {
-                port: crate::ppk2::Transport::Serial(file),
-            },
+            ppk: Ppk2::new(file),
             cal: Calibration {
                 r: [1.8 / 163_840.0 * 4000.0; 5],
                 gs: [0.0; 5],

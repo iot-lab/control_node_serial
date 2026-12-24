@@ -9,6 +9,8 @@
 //!     ppk2_bench stream <tty> [--mv N] [--secs S] [--pulse-line L] [--chip PATH]
 //!                       [--off-at S] [--on-at S] [--spike-ua U]
 
+mod usbfs;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,7 +130,7 @@ fn now_s() -> f64 {
 /// A tty, or a sysfs USB device directory for usbfs
 fn open(args: &Args) -> Result<Ppk2, String> {
     if args.tty.starts_with("/sys/") {
-        Ppk2::open_usb(&args.tty, args.urbs, args.urb_size)
+        usbfs::UsbBulk::open(&args.tty, args.urbs, args.urb_size).map(Ppk2::new)
     } else {
         Ppk2::open(&args.tty)
     }

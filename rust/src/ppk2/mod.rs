@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 pub mod backend;
 pub mod clock;
 pub mod command;
-pub mod usbfs;
 
 /// Command bytes of the PPK2
 pub mod cmd {
@@ -202,17 +201,34 @@ impl RangeSmoother {
     }
 }
 
-enum Transport {
-    Serial(File),
-    Usb(usbfs::UsbBulk),
+/// The way to a PPK2: its serial port, or an other one in the bench tool
+pub trait Port {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Read what arrived, 0 after 100 ms without data
+    fn receive(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
-/// The PPK2 on its serial port, or on its USB data interface
+impl Port for File {
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_all(bytes)
+    }
+
+    fn receive(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
+    }
+}
+
 pub struct Ppk2 {
-    port: Transport,
+    port: Box<dyn Port>,
 }
 
 impl Ppk2 {
+    pub fn new(port: impl Port + 'static) -> Self {
+        Self {
+            port: Box::new(port),
+        }
+    }
+
     /// Open the serial port in raw mode, reads returning after 100 ms
     /// without data
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
@@ -236,32 +252,16 @@ impl Ppk2 {
             }
             libc::tcflush(fd, libc::TCIOFLUSH);
         }
-        Ok(Self {
-            port: Transport::Serial(port),
-        })
-    }
-
-    /// Open the PPK2 data interface with usbfs, from its sysfs device
-    /// directory: `urbs` transfers of `size` bytes in flight
-    pub fn open_usb<P: AsRef<Path>>(sysfs_device: P, urbs: usize, size: usize) -> io::Result<Self> {
-        Ok(Self {
-            port: Transport::Usb(usbfs::UsbBulk::open(sysfs_device, urbs, size)?),
-        })
+        Ok(Self::new(port))
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.port {
-            Transport::Serial(port) => port.write_all(bytes),
-            Transport::Usb(usb) => usb.send(bytes),
-        }
+        self.port.send(bytes)
     }
 
     /// Read what arrived, 0 after 100 ms without data
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match &mut self.port {
-            Transport::Serial(port) => port.read(buf),
-            Transport::Usb(usb) => usb.read(buf),
-        }
+        self.port.receive(buf)
     }
 
     /// Stop measuring and drop what is still on its way
