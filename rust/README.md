@@ -72,7 +72,8 @@ does, the control node replaced by a pseudo terminal (`tests/program/`):
 - `ppk2.rs`: a simulated PPK2, that answers the commands and sends its samples
   in real time: values, events, dates, losses. Only the pulse line of the
   gateway (`--pulse-line`) needs a real one
-- `exits.rs`: signals, serial port missing or gone, messages not read
+- `exits.rs`: signals, serial port missing or gone, messages not read,
+  measures collector that refuses the session or can't be reached
 
 To compare the C and Rust programs on a longer capture (strace of the C tool
 on a gateway), run the harness with each of them, in the image of

@@ -48,9 +48,10 @@ struct FakePpk2 {
     lose: Arc<AtomicU64>,
     /// Nothing sent any more
     silent: Arc<AtomicBool>,
+    unplugged: Arc<AtomicBool>,
     /// Wall clock at the first sample, in seconds
     start: Receiver<f64>,
-    /// Commands received, once the program closed the port
+    /// Commands received, once the port is closed
     commands: JoinHandle<Vec<Vec<u8>>>,
 }
 
@@ -65,7 +66,7 @@ impl FakePpk2 {
             0
         );
         let lose = Arc::new(AtomicU64::new(0));
-        let silent = Arc::new(AtomicBool::new(false));
+        let [silent, unplugged] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
         let (tx, start) = mpsc::channel();
         let mut device = Device {
             port,
@@ -73,6 +74,7 @@ impl FakePpk2 {
             inputs,
             lose: lose.clone(),
             silent: silent.clone(),
+            unplugged: unplugged.clone(),
             started: tx,
             measuring: None,
             next: 0,
@@ -82,6 +84,7 @@ impl FakePpk2 {
             tty,
             lose,
             silent,
+            unplugged,
             start,
             commands: thread::spawn(move || device.run()),
         }
@@ -94,6 +97,7 @@ struct Device<F> {
     inputs: F,
     lose: Arc<AtomicU64>,
     silent: Arc<AtomicBool>,
+    unplugged: Arc<AtomicBool>,
     started: mpsc::Sender<f64>,
     /// Time of the sample 0, by the monotonic and the wall clocks
     measuring: Option<(Instant, f64)>,
@@ -105,7 +109,7 @@ impl<F: Fn(u64, f64) -> Inputs> Device<F> {
     fn run(&mut self) -> Vec<Vec<u8>> {
         let mut commands = Vec::new();
         let mut received = Vec::new();
-        loop {
+        while !self.unplugged.load(Ordering::Relaxed) {
             let mut buf = [0; 64];
             match self.port.read(&mut buf) {
                 Ok(n) => received.extend_from_slice(&buf[..n]),
@@ -125,6 +129,7 @@ impl<F: Fn(u64, f64) -> Inputs> Device<F> {
             }
             thread::sleep(Duration::from_millis(2));
         }
+        commands
     }
 
     fn apply(&mut self, command: u8) {
@@ -425,6 +430,81 @@ fn nothing_sent_any_more() {
         "cn_serial_error: PPK2 sent nothing for 2 s, device disconnected?"
     );
     assert_last_measure(&dir, &program.messages);
+}
+
+#[test]
+fn unplugged() {
+    let ppk2 = FakePpk2::new(metadata(), |_, _| Inputs {
+        adc: 1000,
+        logic: 0,
+    });
+    let mut program = start(&ppk2, &[]);
+    program.wait_for("cn_serial_ready");
+    ppk2.unplugged.store(true, Ordering::Relaxed);
+    assert_eq!(program.exit_code(), Some(1));
+    // the read is stopped by an error, or the next ones are empty
+    let last = program.messages.lines().last().unwrap();
+    assert!(
+        [
+            "cn_serial_error: Error serial read: Input/output error (os error 5)",
+            "cn_serial_error: PPK2 sent nothing for 2 s, device disconnected?",
+        ]
+        .contains(&last),
+        "{last}"
+    );
+}
+
+/// The gateway is told that its commands are not done
+#[test]
+fn commands_refused_once_unplugged() {
+    let ppk2 = FakePpk2::new(metadata(), |_, _| Inputs {
+        adc: 1000,
+        logic: 0,
+    });
+    let mut program = start(&ppk2, &[]);
+    program.wait_for("cn_serial_ready");
+    // not during a read: the next ones are empty for sure
+    program.pause();
+    ppk2.unplugged.store(true, Ordering::Relaxed);
+    ppk2.commands.join().unwrap();
+    program.send("start dc\n");
+    program.signal(libc::SIGCONT);
+    program.wait_for("cn_serial_error: start: Input/output error (os error 5)");
+    program.wait_for("start NACK");
+    program.wait_for("cn_serial_error: PPK2 sent nothing for 2 s, device disconnected?");
+    assert_eq!(program.exit_code(), Some(1));
+}
+
+/// D7 not wired, only noise on it: told once, the samples are dated by their
+/// reads
+#[test]
+fn no_pulse_on_d7() {
+    let ppk2 = FakePpk2::new(metadata(), |n, _| Inputs {
+        adc: 1000,
+        logic: if n % 50_000 < 3 { D7 } else { 0 },
+    });
+    let mut program = start(&ppk2, &["--pps"]);
+    program.wait_for("cn_serial_ready");
+    let start = Instant::now();
+    program.send("start dc\n");
+    program.wait_for("start ACK");
+    let mut messages = [(); 2].map(|()| program.message().unwrap());
+    let took = start.elapsed().as_secs_f64();
+    assert!((10.0..20.0).contains(&took), "{took} s: {messages:?}");
+    messages.sort();
+    let [noise, no_pulse] = messages;
+    assert!(
+        noise.ends_with(
+            " extra rising edges ignored, 0 pulses not matching the sample count (no sample lost)"
+        ),
+        "{noise}"
+    );
+    assert_eq!(
+        no_pulse,
+        "cn_serial_error: D7: no pulse for 10 s, samples dated by the USB reads, some ms late"
+    );
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0));
 }
 
 /// The last measure printed is the last one of the file, whole

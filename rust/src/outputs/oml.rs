@@ -461,6 +461,24 @@ mod tests {
         assert!(OmlConfig::parse("<omlc id='a'").is_err());
         let commented = "<!-- <omlc id='a'> --><omlc id='b'></omlc>";
         assert_eq!(OmlConfig::parse(commented).unwrap().id, "b");
+        // a value without its quotes is not one
+        let config = OmlConfig::parse("<omlc id=node exp_id='7'></omlc>").unwrap();
+        assert_eq!((config.id.as_str(), config.exp_id.as_str()), ("", "7"));
+    }
+
+    /// The files are read during the experiment
+    #[test]
+    fn written_each_second() {
+        let dir = std::env::temp_dir().join(format!("cns-oml-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml = XML.replace("{dir}", &dir.to_string_lossy());
+        let mut oml = OmlOutputs::start(&OmlConfig::parse(&xml).unwrap()).unwrap();
+        oml.radio(1, 0, 11, -91);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        oml.radio(2, 0, 11, -91);
+        let radio = std::fs::read_to_string(dir.join("radio.oml")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(radio.matches("\t11\t-91\n").count(), 2);
     }
 
     #[test]

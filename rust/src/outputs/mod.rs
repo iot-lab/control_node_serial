@@ -256,3 +256,54 @@ impl Outputs {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader of the control node may still have measures at the stop
+    #[test]
+    fn measures_after_the_stop_left_out() {
+        let dir = std::env::temp_dir().join(format!("cns-outputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let files = ["c", "r", "e", "s"].map(|name| Some(path(name)));
+        let mut out = Outputs::start(true, None, &files, None, 0).unwrap();
+        let measures = |out: &mut Outputs, sec: u32| {
+            out.consumption(sec, 0, 1.0, 2.0, 0.5);
+            out.sampled(&SampledMeasure {
+                sec,
+                usec: 1,
+                period_ns: 1000,
+                fields: collector_protocol::CURRENT,
+                voltage: 3.0,
+                current: 0.5,
+                min: 0.5,
+                max: 0.5,
+            });
+            out.radio(sec, 0, 11, -70);
+            out.sniffer(sec, 0, 26, -37, 255, true, 24);
+            out.event(sec, 0, 1, "gpio0");
+            out.tick();
+        };
+        measures(&mut out, 1);
+        out.stop();
+        measures(&mut out, 2);
+        out.stop();
+        for (file, lines) in files.iter().flatten().zip([2, 1, 1, 1]) {
+            let text = std::fs::read_to_string(file).unwrap();
+            assert_eq!(text.lines().count(), lines, "{text}");
+            assert!(!text.contains("\"timestamp_s\":2"), "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn oml_configuration_that_is_not_text() {
+        let path = std::env::temp_dir().join(format!("cns-notxml-{}", std::process::id()));
+        std::fs::write(&path, b"\xff\xfe").unwrap();
+        let out = Outputs::start(false, path.to_str(), &Default::default(), None, 0).unwrap();
+        assert!(out.oml.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+}

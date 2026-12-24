@@ -190,6 +190,8 @@ mod tests {
         assert_eq!(strs(&sscanf("x -5", "x %i")), ["-5"]);
         assert_eq!(strs(&sscanf("x 09", "x %i %i")), ["0", "9"]);
         assert!(sscanf("x a", "x %i").is_empty());
+        // white space before a value, none in the format
+        assert_eq!(strs(&sscanf("x   5 dc", "x%i%8s")), ["5", "dc"]);
     }
 
     #[test]

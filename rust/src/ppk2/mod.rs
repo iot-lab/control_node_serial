@@ -355,6 +355,38 @@ mod tests {
         assert_eq!(cal.r, [1000.0; RANGES]);
         assert_eq!(cal.o, [100.0; RANGES]);
         assert!(Calibration::parse("R0: 1\nEND").is_err());
+        // other lines, unknown keys and ranges, values that are not numbers
+        let others = "PPK2\nVDD: 3300\nIA: 56\nR5: 5\nZ1: 5\nR1a: 5\nGS3: none\n";
+        assert_eq!(Calibration::parse(&(metadata() + others)).unwrap(), cal);
+    }
+
+    #[test]
+    fn not_a_serial_port() {
+        let error = |path: &str| Ppk2::open(path).err().unwrap().raw_os_error();
+        assert_eq!(error("/dev/null"), Some(libc::ENOTTY));
+        assert_eq!(error("/nonexistent/tty"), Some(libc::ENOENT));
+    }
+
+    /// Sends all the time, whatever it is told
+    struct Endless;
+
+    impl Port for Endless {
+        fn send(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn receive(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+    }
+
+    /// The gateway kills the program 5 s after it told it to end
+    #[test]
+    fn device_that_does_not_stop() {
+        let start = Instant::now();
+        Ppk2::new(Endless).stop_and_drain().unwrap();
+        let took = start.elapsed().as_secs_f64();
+        assert!((2.0..3.5).contains(&took), "{took} s");
     }
 
     #[test]

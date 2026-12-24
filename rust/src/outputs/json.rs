@@ -600,7 +600,23 @@ mod tests {
         let path = Some("/nonexistent/r.jsonl".to_string());
         assert!(!started([None, path, None, None], None));
         // told, the files are written all the same
-        assert!(started(Default::default(), Some("localhost:port")));
+        for address in ["localhost:port", "no such host:24224", "224.0.0.1:24224"] {
+            let mut out = JsonOutputs::start(&Default::default(), Some(address), 0).unwrap();
+            assert!(out.socket.as_ref().unwrap().fd.is_none(), "{address}");
+            out.radio(1, 2, 11, -3);
+        }
+    }
+
+    #[test]
+    fn line_too_long_left_out() {
+        let line = |len: usize| {
+            let mut l = Line::begin(false, EVENT, 1, 2);
+            let used = "{\"timestamp_s\":1,\"timestamp_us\":2,\"x\":}\n".len();
+            l.raw("x", &"1".repeat(len - used));
+            l.end()
+        };
+        assert_eq!(line(LINE_MAX_LEN - 1).len(), LINE_MAX_LEN - 1);
+        assert_eq!(line(LINE_MAX_LEN), "");
     }
 
     /// Measures sent until one arrives
@@ -644,6 +660,59 @@ mod tests {
                 "{\"stream\":\"event\",\"time\":\"3.000004\",\"value\":1,\"name\":\"gpio0\"}";
             assert_eq!(last, Some(event), "{addr}");
         }
+    }
+
+    /// Fluent Bit started after the program
+    #[test]
+    fn stream_server_started_later() {
+        // a port of this process, below the ones of the outgoing connections
+        let first = 30_100 + (std::process::id() % 80) as u16 * 10;
+        let port = (first..first + 10)
+            .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+            .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        let mut out = JsonOutputs::start(&Default::default(), Some(&addr), 0).unwrap();
+        out.radio(1, 1, 11, -3);
+        let listener = std::net::TcpListener::bind(&addr).unwrap();
+        let mut peer = until_received(&mut out, &listener);
+        out.stop();
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut got).unwrap();
+        assert!(got.starts_with("{\"stream\":\"radio\",\"time\":\"1.000002\""));
+    }
+
+    /// The connection is waited for, without a new one for each line
+    #[test]
+    fn stream_server_slow_to_accept() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // room for one connection not accepted yet, taken
+        // SAFETY: plain call on an open socket
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let addr = listener.local_addr().unwrap();
+        let first = std::net::TcpStream::connect(addr).unwrap();
+        let mut out = JsonOutputs::start(&Default::default(), Some(&addr.to_string()), 0).unwrap();
+        let fd = |out: &JsonOutputs| {
+            let socket = out.socket.as_ref().unwrap();
+            socket.fd.as_ref().map(|fd| fd.as_raw_fd())
+        };
+        let connecting = fd(&out);
+        assert!(connecting.is_some());
+        for _ in 0..100 {
+            out.radio(1, 1, 11, -3);
+        }
+        assert_eq!(fd(&out), connecting);
+        drop(listener.accept().unwrap());
+        drop(first);
+        // the system tries again after a second
+        let mut peer = until_received(&mut out, &listener);
+        assert_eq!(fd(&out), connecting);
+        out.stop();
+        let mut got = String::new();
+        std::io::Read::read_to_string(&mut peer, &mut got).unwrap();
+        assert!(
+            got.lines().all(|l| l.contains("\"time\":\"1.000002\"")),
+            "{got}"
+        );
     }
 
     #[test]

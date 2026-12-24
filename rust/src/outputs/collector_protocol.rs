@@ -704,6 +704,9 @@ mod tests {
         assert!(decode(LOSS, &[4, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert!(decode(12, &[]).is_err());
         assert!(decode(SAMPLED, &[0; 22]).is_err());
+        // more than its content
+        assert!(decode(END, &[0]).is_err());
+        assert!(decode(WRITTEN, &[0; 9]).is_err());
         let mut short: &[u8] = &[HELLO, 10, 0, 0, 0, 1];
         assert!(read_record(&mut short, &mut Vec::new()).is_err());
         let mut huge: &[u8] = &[CONSUMPTION, 0xff, 0xff, 0xff, 0xff];

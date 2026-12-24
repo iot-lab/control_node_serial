@@ -175,6 +175,8 @@ mod tests {
             Ok(Command::Consumption(None))
         );
         assert!(parse("config_consumption_measure start 3.3V p 1").is_err());
+        // the values in an other order
+        assert!(parse("config_consumption_measure start 3.3V c 1 v 0 p 0 -p 100 -a 1").is_err());
     }
 
     fn samples(line: &str) -> u32 {

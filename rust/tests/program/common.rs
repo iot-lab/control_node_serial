@@ -82,6 +82,15 @@ impl Program {
         assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
 
+    /// Stop the program where it is, up to a SIGCONT
+    pub fn pause(&self) {
+        self.signal(libc::SIGSTOP);
+        let mut status = 0;
+        // SAFETY: plain call, the child is not waited yet
+        let pid = unsafe { libc::waitpid(self.child.id() as i32, &mut status, libc::WUNTRACED) };
+        assert!(pid > 0 && libc::WIFSTOPPED(status), "{status:#x}");
+    }
+
     /// The end of the session for the program
     pub fn close_stdin(&mut self) {
         self.stdin = None;

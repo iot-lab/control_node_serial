@@ -6,11 +6,15 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use control_node_serial::outputs::collector_protocol::{Record, read_record, write_record};
 
 use crate::common::{self, Program, TIMEOUT};
 
@@ -100,11 +104,12 @@ fn assert_files_complete(dir: &Path) {
 }
 
 /// A session that got the whole capture and is still running
-fn session(name: &str) -> (PathBuf, Program, File) {
+fn session(name: &str, options: &[&str]) -> (PathBuf, Program, File) {
     let dir = common::output_dir(name);
     let (mut terminal, tty) = common::open_terminal();
     let mut args = common::file_options(&dir);
     args.extend(["-t".into(), tty]);
+    args.extend(options.iter().map(|o| o.to_string()));
     let mut program = Program::start(args);
     program.wait_for("cn_serial_ready");
     terminal.write_all(&capture("control_node.bin")).unwrap();
@@ -115,7 +120,7 @@ fn session(name: &str) -> (PathBuf, Program, File) {
 #[test]
 fn stopped_by_a_signal() {
     for (name, signal) in [("sigterm", libc::SIGTERM), ("sigint", libc::SIGINT)] {
-        let (dir, mut program, _terminal) = session(name);
+        let (dir, mut program, _terminal) = session(name, &[]);
         program.signal(signal);
         assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
         assert_files_complete(&dir);
@@ -124,7 +129,7 @@ fn stopped_by_a_signal() {
 
 #[test]
 fn serial_port_gone() {
-    let (dir, mut program, terminal) = session("unplugged");
+    let (dir, mut program, terminal) = session("unplugged", &[]);
     drop(terminal);
     assert_eq!(program.exit_code(), Some(1));
     assert!(
@@ -181,4 +186,85 @@ fn ends_with_messages_not_read() {
     let _ = program.wait();
     let status = status.expect("still running 4 s after the signal");
     assert_eq!(status.code(), Some(0));
+}
+
+fn next_record(gateway: &mut TcpStream) -> Record {
+    read_record(gateway, &mut Vec::new()).unwrap().unwrap()
+}
+
+/// The next connection of the program to its collector, `answer` given to its
+/// hello
+fn next_connection(listener: &TcpListener, answer: Record) -> TcpStream {
+    let (mut gateway, _) = listener.accept().unwrap();
+    let hello = next_record(&mut gateway);
+    assert!(matches!(hello, Record::Hello { .. }), "{hello:?}");
+    write_record(&mut gateway, &answer).unwrap();
+    gateway
+}
+
+/// A session whose collector refuses it: the files are complete, the gateway
+/// is told once
+#[test]
+fn refused_by_the_collector() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || next_connection(&listener, Record::Refused("no session".into())));
+    let (dir, mut program, _terminal) = session("refused", &["-m", &address]);
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
+    assert_files_complete(&dir);
+    let refused = format!("{address}: session refused (no session), measures not sent\n");
+    assert_eq!(program.messages.matches(&refused).count(), 1);
+}
+
+/// Everything is written, only the answer to the end is lost: no measure told
+/// as missing
+#[test]
+fn answer_of_the_collector_to_the_end_lost() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (ended, records) = mpsc::channel();
+    thread::spawn(move || {
+        let mut gateway = next_connection(&listener, Record::Welcome(0));
+        let mut records = 0;
+        while next_record(&mut gateway) != Record::End {
+            records += 1;
+        }
+        write_record(&mut gateway, &Record::Written(records)).unwrap();
+        drop(gateway);
+        next_connection(&listener, Record::Refused("session ended".into()));
+        ended.send(records).unwrap();
+    });
+    let (dir, mut program, _terminal) = session("end-lost", &["-m", &address]);
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
+    assert_files_complete(&dir);
+    assert!(records.recv_timeout(TIMEOUT).unwrap() > 0);
+    assert!(
+        !program.messages.contains("measures not"),
+        "{}",
+        program.messages
+    );
+}
+
+/// Nobody takes the measures: the gateway is told how many
+#[test]
+fn collector_out_of_reach() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let (dir, mut program, _terminal) = session("unreachable", &["-m", &address]);
+    program.close_stdin();
+    assert_eq!(program.exit_code(), Some(0), "{}", program.messages);
+    assert_files_complete(&dir);
+    for stream in ["consumption", "radio", "sniffer"] {
+        let measures = capture(&format!("expected/{stream}.jsonl"));
+        let n = measures.iter().filter(|b| **b == b'\n').count();
+        let told = format!("{address}: {n} {stream} measures not confirmed at the end\n");
+        assert!(
+            program.messages.contains(&told),
+            "{told}{}",
+            program.messages
+        );
+    }
 }

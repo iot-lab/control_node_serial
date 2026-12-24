@@ -1355,4 +1355,164 @@ mod tests {
         assert_eq!(first, [current(1)]);
         assert_eq!(second, [current(1), Record::End]);
     }
+
+    fn sampled(usec: u32) -> SampledMeasure {
+        SampledMeasure {
+            sec: 1,
+            usec,
+            period_ns: 10_000_000,
+            fields: protocol::CURRENT,
+            voltage: 3.0,
+            current: 0.5,
+            min: 0.5,
+            max: 0.5,
+        }
+    }
+
+    /// The measures of a PPK2 seen while they are made, the last ones too when
+    /// they stop
+    #[test]
+    fn sampled_measures_sent_each_100_ms() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, received) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = accept(&listener);
+            welcome(&mut s, 0, 0);
+            let mut buf = Vec::new();
+            while let Ok(Some(r)) = protocol::read_record(&mut s, &mut buf) {
+                let _ = tx.send(r);
+            }
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
+        for i in 0..30 {
+            out.sampled(&sampled(i * 10_000));
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(BLOCK_PERIOD);
+        out.tick();
+        let (mut blocks, mut measures) = (0, 0);
+        while measures < 30 {
+            let Ok(Record::Sampled(b)) = received.recv_timeout(TEST_TIMEOUT) else {
+                panic!("{measures} measures received");
+            };
+            assert_eq!(b.time(0), (1, measures * 10_000));
+            measures += b.current.len() as u32;
+            blocks += 1;
+        }
+        assert!((2..15).contains(&blocks), "{blocks} blocks");
+    }
+
+    /// All the ones made while the collector restarted, in their order
+    #[test]
+    fn records_waiting_for_the_collector() {
+        const EVENTS: u32 = 10_000;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            // tried again after a second
+            drop(accept(&listener));
+            let (mut s, _) = accept(&listener);
+            let events = welcome(&mut s, 0, EVENTS as usize);
+            assert_eq!(read_session(&mut s), [Record::End]);
+            events
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
+        // some 300 kB: written in pieces
+        for usec in 0..EVENTS {
+            out.event(1, usec, 1, "gpio0");
+        }
+        out.stop();
+        let events = collector.join().unwrap();
+        for (i, event) in (0..).zip(events) {
+            assert!(
+                matches!(event, Record::Event { usec, .. } if usec == i),
+                "{event:?}, not {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn answers_cut_too_large_and_out_of_place() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let collector = thread::spawn(move || {
+            // the count in two pieces, then an answer that has no place there
+            let (mut s, _) = accept(&listener);
+            let first = welcome(&mut s, 0, 1);
+            let mut written = Vec::new();
+            protocol::encode(&Record::Written(1), &mut written);
+            s.write_all(&written[..7]).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            s.write_all(&written[7..]).unwrap();
+            protocol::write_record(&mut s, &Record::Welcome(0)).unwrap();
+            // more records written than sent
+            let (mut s, _) = accept(&listener);
+            let second = welcome(&mut s, 1, 1);
+            protocol::write_record(&mut s, &Record::Written(9)).unwrap();
+            (first, second, read_session(&mut s))
+        });
+        let mut out = CollectorOutput::start(&addr, "n", 0, "", None);
+        let mut send = |sec| {
+            out.consumption(sec, 0, f64::NAN, f64::NAN, 0.5);
+            out.close_block();
+            out.send_batch();
+        };
+        send(1);
+        thread::sleep(Duration::from_millis(500));
+        send(2);
+        thread::sleep(Duration::from_millis(1000));
+        out.stop();
+        let (first, second, end) = collector.join().unwrap();
+        assert_eq!(first, [current(1)]);
+        assert_eq!(second, [current(2)], "the first one was written");
+        assert_eq!(end, [Record::End]);
+    }
+
+    /// The end waits for room in the queue: a collector that comes back late
+    #[test]
+    fn stop_with_a_full_queue() {
+        let mut out = CollectorOutput::start("127.0.0.1:9", "n", 0, "", None);
+        let (tx, queue) = mpsc::sync_channel(1);
+        out.tx = tx;
+        let event = Record::Event {
+            sec: 1,
+            usec: 0,
+            value: 1,
+            name: "gpio0".into(),
+        };
+        out.queue(vec![event.clone()]);
+        out.queue(vec![current(1)]);
+        assert_eq!(out.dropped, [1, 0, 0, 0]);
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let mut records = Vec::new();
+            loop {
+                match queue.recv_timeout(TEST_TIMEOUT).unwrap() {
+                    Msg::Records(r) => records.extend(r),
+                    Msg::Stop => return records,
+                }
+            }
+        });
+        out.stop();
+        let loss = Record::Loss {
+            stream: protocol::CONSUMPTION_STREAM,
+            measures: 1,
+        };
+        assert_eq!(reader.join().unwrap(), [event, loss]);
+        assert_eq!(out.dropped, [0; 4]);
+    }
+
+    /// Nothing gathered for a collector that will never take it
+    #[test]
+    fn no_measure_kept_once_refused() {
+        let mut out = CollectorOutput::start("127.0.0.1:9", "n", 0, "", None);
+        out.dead.store(true, Ordering::Relaxed);
+        out.sampled(&sampled(0));
+        out.consumption(1, 0, 1.0, 1.0, 1.0);
+        out.radio(1, 0, 11, -50);
+        out.event(1, 0, 1, "gpio0");
+        assert!(out.sampled.is_none() && out.block.is_none());
+        assert!(out.radio.is_empty() && out.batch.is_empty());
+    }
 }

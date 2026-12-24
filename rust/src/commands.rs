@@ -294,6 +294,8 @@ mod tests {
         assert!(frame("start nothing").is_none());
         assert!(frame("green_led_on ").is_none());
         assert!(frame("unknown").is_none());
+        // the format matches it, up to 8 characters
+        assert!(frame(&format!("start{}", "x".repeat(40))).is_none());
     }
 
     #[test]

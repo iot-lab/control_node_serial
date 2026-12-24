@@ -124,6 +124,12 @@ impl WallClock {
     /// clock since the last time, if any
     pub fn update(&mut self) -> Option<f64> {
         let (took, reading) = Self::read(self.base);
+        self.take(took, reading)
+    }
+
+    /// A reading of both clocks, `took` seconds between the ones of the raw
+    /// clock
+    fn take(&mut self, took: f64, reading: (f64, f64)) -> Option<f64> {
         let age = reading.0 - self.readings.back().map_or(0.0, |last| last.0);
         if took > WALL_DEVIATION_S && age < MAX_READING_AGE_S {
             return None;
@@ -573,5 +579,44 @@ mod tests {
         }
         clock.add_pulse(1_000_000, 10.0);
         assert_eq!(clock.missing_at_pulse(1_900_054, 19.0), Some(0));
+    }
+
+    #[test]
+    fn slow_readings_of_the_wall_clock_left_out() {
+        let t = 1000.0;
+        let mut wall = WallClock {
+            base: 0,
+            readings: VecDeque::from([(t - 0.04, 5.0), (t, 5.0)]),
+            line: (5.0, 0.0),
+            from: f64::NEG_INFINITY,
+            previous: (5.0, 0.0),
+        };
+        // preempted between the clocks: not a step of 5 ms
+        assert_eq!(wall.take(0.01, (t + 0.04, 5.005)), None);
+        assert!((wall.offset(t + 0.04) - 5.0).abs() < 1e-9);
+        // but better than none for more than a second
+        assert!(wall.take(0.01, (t + 1.04, 5.2)).is_some());
+        assert!((wall.offset(t + 1.04) - 5.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_anchors_forgotten() {
+        // the crystal of the PPK2 warms up: 20 ppm slower after 20 s
+        let (cold, warm) = (10e-6, 10.0002e-6);
+        let time = |n: u64| {
+            let after = n.saturating_sub(2_000_000);
+            (n - after) as f64 * cold + after as f64 * warm
+        };
+        let last = 15_000_000;
+        let mut clock = SampleClock::new();
+        for n in (100_000..=last).step_by(100_000) {
+            clock.add_pulse(n, time(n));
+        }
+        assert!((clock.sample_period(last) - warm).abs() < 1e-12);
+        clock.reset_pulses();
+        for n in (4_000..=last).step_by(4_000) {
+            clock.add_arrival(n, time(n) + 0.0047);
+        }
+        assert!((clock.sample_period(last) - warm).abs() < 1e-12);
     }
 }
