@@ -93,9 +93,7 @@ pub fn parse(program: &str, args: &[String]) -> Result<Args, i32> {
         ..Default::default()
     };
     let fail = |msg: String| {
-        if !msg.is_empty() {
-            print_error(&msg);
-        }
+        print_error(&msg);
         usage(program);
         Err(EINVAL)
     };

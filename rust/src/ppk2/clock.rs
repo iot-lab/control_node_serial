@@ -342,15 +342,8 @@ impl SampleClock {
         Some(t - (n - index as f64) * SAMPLE_PERIOD_S)
     }
 
-    /// Fitted sample period in seconds, from the pulses or the arrivals
-    pub fn period(&self, index: u64) -> Option<f64> {
-        if self.pulse_locked(index) {
-            return self.pulse_fit.map(|f| f.1);
-        }
-        self.arrival_fit.map(|f| f.1)
-    }
-
-    /// `period`, the nominal one while the fits are not settled
+    /// Fitted sample period in seconds, from the pulses or the arrivals, the
+    /// nominal one while the fits are not settled
     fn sample_period(&self, index: u64) -> f64 {
         self.pulse_fit
             .filter(|_| self.pulse_locked(index))
@@ -421,7 +414,7 @@ mod tests {
         assert!(clock.pulse_locked(400_000));
         let t = clock.time(250_000).unwrap();
         assert!((t - (t0 + 250_000.0 * period)).abs() < 2e-5);
-        assert!((clock.period(250_000).unwrap() - period).abs() < 1e-10);
+        assert!((clock.sample_period(250_000) - period).abs() < 1e-10);
         // pulses lost for more than 5 s: back to the arrivals
         assert!(!clock.pulse_locked(900_000));
     }
